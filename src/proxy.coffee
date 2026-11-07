@@ -21,10 +21,11 @@ proxyRequest = (req, server, cfg) ->
   proxy = findProxy cfg, url.pathname
   return null unless proxy
   base = proxy.prefix
-
-  # Canonical trailing slash so the app's relative URLs resolve under the prefix.
-  if url.pathname is base
-    return new Response null, status: 308, headers: { Location: base + '/' + url.search }
+  # Exact match maps straight to the upstream (with its own path, if any)
+  # with no 308 — this is what lets an upstream carry a rewrite prefix: a
+  # proxy like /v1/systemone -> <host:port>/v1/systemone makes the client
+  # path become the real upstream API path 1:1 (and any alias of it, e.g.
+  # /v1/decisions -> the same upstream path).
 
   ip = peerIp req, server
   unless ip in ['127.0.0.1', '::1'] or cfg.allowedCidrs.some((c) -> cidrContains c, ip)
