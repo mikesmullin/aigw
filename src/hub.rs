@@ -1,0 +1,951 @@
+//! Central scheduling state: the request queue (per-model concurrency,
+//! preference resolution + fallback, implicit turn affinity, same-model
+//! batching, Q4 priority), finish_reason tracking, the retention gate, and
+//! gate-timed preset swaps.
+//!
+//! PLAN references: Phase 3 (scheduling core), Q2-b (60 s quiet from last
+//! activity), Q4 (untagged = low priority), Q5 (aigw-encapsulated scheduling;
+//! implicit turn affinity), Phase 3.15 (gate-timed admin swaps).
+//!
+//! Preset process lifecycle lives in `crate::runtime`; this module owns the
+//! queue/gate side and the retention policy that ties the two together.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use serde_json::json;
+use tokio::sync::{oneshot, Mutex, Notify};
+
+use crate::config::Config;
+use crate::runtime::{Phase, Runtime, SpawnOutcome};
+
+/// Safety expiry for chat turn records that never got an `end` notification.
+pub const TURN_EXPIRY: Duration = Duration::from_secs(1800);
+/// Finished pending-swap ops are pruned after this long.
+const PENDING_PRUNE: Duration = Duration::from_secs(3600);
+
+#[derive(Debug, Clone)]
+pub struct GrantFail {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Grant {
+    /// Granted model reference (`local:<alias>` / `<provider>:<alias>`).
+    Granted(String),
+    Failed(GrantFail),
+}
+
+#[derive(Debug, Clone)]
+pub struct NewWaiter {
+    /// Ordered preference chain of normalized references.
+    pub prefs: Vec<String>,
+    pub session: Option<String>,
+    pub turn: Option<String>,
+    pub tagged: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum HubStart {
+    Running,
+    Starting,
+    PendingSwap { id: u64, blockers: Vec<String> },
+    WaitTimeout,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingStatus {
+    Pending,
+    Executing,
+    Done,
+    Failed,
+}
+
+struct PendingOp {
+    id: u64,
+    target: String,
+    blockers: Vec<String>,
+    requested: Instant,
+    status: PendingStatus,
+    note: Option<String>,
+}
+
+struct Waiter {
+    id: u64,
+    prefs: Vec<String>,
+    tagged: bool,
+    session: Option<String>,
+    turn: Option<String>,
+    enqueued: Instant,
+    tx: oneshot::Sender<Grant>,
+}
+
+struct Session {
+    in_flight: usize,
+    last_ref: Option<String>,
+    last_finish: Option<String>,
+    last_activity: Instant,
+}
+
+impl Session {
+    /// Q2-b: active while in-flight, or while its last completion was recent
+    /// and non-terminal (`stop`/`error` release it; quiet ≥ quiet_timeout does).
+    fn active(&self, quiet_secs: u64) -> bool {
+        if self.in_flight > 0 {
+            return true;
+        }
+        let recent = self.last_activity.elapsed().as_secs() < quiet_secs;
+        let terminal = matches!(self.last_finish.as_deref(), Some("stop") | Some("error"));
+        recent && !terminal
+    }
+}
+
+struct TurnRec {
+    session: String,
+    turn: String,
+    models: Vec<String>,
+    started: Instant,
+    updated: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Servable,
+    Eventual,
+    Unavailable,
+    Disabled,
+    Unknown,
+}
+
+struct Inner {
+    seq: u64,
+    pending: VecDeque<PendingOp>,
+    in_flight: HashMap<String, usize>,
+    waiters: VecDeque<Waiter>,
+    /// turn -> (granted reference, last grant time)
+    affinity: HashMap<String, (String, Instant)>,
+    sessions: HashMap<String, Session>,
+    /// raw turn id -> record (turn ids are globally unique — chat sends uuids)
+    turns: HashMap<String, TurnRec>,
+}
+
+pub struct Hub {
+    pub cfg: Arc<Config>,
+    rt: Arc<Runtime>,
+    cache_dir: PathBuf,
+    created: Instant,
+    inner: Mutex<Inner>,
+    notify: Notify,
+    arc: std::sync::Mutex<Option<Arc<Hub>>>,
+}
+
+impl Hub {
+    pub fn new(rt: Arc<Runtime>) -> Hub {
+        let cache_dir = rt.cache_dir.clone();
+        Hub {
+            cfg: rt.cfg.clone(),
+            rt,
+            cache_dir,
+            created: Instant::now(),
+            inner: Mutex::new(Inner {
+                seq: 0,
+                pending: VecDeque::new(),
+                in_flight: HashMap::new(),
+                waiters: VecDeque::new(),
+                affinity: HashMap::new(),
+                sessions: HashMap::new(),
+                turns: HashMap::new(),
+            }),
+            notify: Notify::new(),
+            arc: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_arc(&self, arc: Arc<Hub>) {
+        if let Ok(mut g) = self.arc.lock() {
+            *g = Some(arc);
+        }
+    }
+
+    fn arc(&self) -> Option<Arc<Hub>> {
+        self.arc.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.rt
+    }
+
+    pub fn http(&self) -> reqwest::Client {
+        self.rt.http.clone()
+    }
+
+    // ------------------------------------------------------------------
+    // preset start/stop (lifecycle policy lives here; mechanism in runtime)
+    // ------------------------------------------------------------------
+
+    /// Chat/admin entry point: start a preset, or — when its port is held by a
+    /// running preset — register a gate-timed pending swap (Q1-B: chat
+    /// initiates, aigw times the swap behind the retention gate).
+    /// Presets that must be evicted before `alias` may start: same-port
+    /// running holders (the VRAM-exclusivity convention), plus — when the
+    /// target is `exclusive` — every other running preset, and — when any
+    /// *other* running preset is `exclusive` — that preset.
+    fn blockers_for(&self, alias: &str, phases: &HashMap<String, Phase>) -> Vec<String> {
+        let Some(p) = self.cfg.local.get(alias) else {
+            return Vec::new();
+        };
+        let mut blockers: Vec<String> = Vec::new();
+        // Same-port holders come from the runtime (live phases); the rest
+        // from the config + phase map.
+        for (other, phase) in phases {
+            if other == alias
+                || !matches!(phase, Phase::Running | Phase::Starting)
+            {
+                continue;
+            }
+            let other_exclusive = self
+                .cfg
+                .local
+                .get(other)
+                .map(|o| o.exclusive)
+                .unwrap_or(false);
+            let same_port = self
+                .cfg
+                .local
+                .get(other)
+                .map(|o| o.port == p.port)
+                .unwrap_or(false);
+            if same_port || p.exclusive || other_exclusive {
+                blockers.push(other.clone());
+            }
+        }
+        blockers.sort();
+        blockers
+    }
+
+    pub async fn start_preset(&self, alias: &str, block_secs: u64) -> Result<HubStart> {
+        if !self.cfg.local.contains_key(alias) {
+            return Err(anyhow::anyhow!("unknown preset `{alias}`"));
+        }
+        let phases = self.rt.phases().await;
+        let blockers = self.blockers_for(alias, &phases);
+        if !blockers.is_empty() {
+            let id = self.register_pending(alias, blockers.clone()).await;
+            return Ok(HubStart::PendingSwap { id, blockers });
+        }
+        match self.rt.start(alias, block_secs).await? {
+            SpawnOutcome::Running => Ok(HubStart::Running),
+            SpawnOutcome::Starting => Ok(HubStart::Starting),
+            SpawnOutcome::WaitTimeout => Ok(HubStart::WaitTimeout),
+            SpawnOutcome::Error(e) if e.contains("EADDRINUSE") => {
+                // Lost a start race (or a foreign occupant): recompute once.
+                // A fresh blocker set becomes a pending swap; a truly
+                // unmanaged port gets a clear error instead of a
+                // retry-loop or a misleading swap signal.
+                let phases = self.rt.phases().await;
+                let blockers = self.blockers_for(alias, &phases);
+                if blockers.is_empty() {
+                    let port = self.cfg.local.get(alias).map(|p| p.port).unwrap_or(0);
+                    Ok(HubStart::Error(format!(
+                        "port {port} is held by a process aigw does not manage \
+                         (stale preset process?) — free it and retry"
+                    )))
+                } else {
+                    let id = self.register_pending(alias, blockers.clone()).await;
+                    Ok(HubStart::PendingSwap { id, blockers })
+                }
+            }
+            SpawnOutcome::Error(e) => Ok(HubStart::Error(e)),
+        }
+    }
+
+    async fn register_pending(&self, alias: &str, blockers: Vec<String>) -> u64 {
+        let id = {
+            let mut inner = self.inner.lock().await;
+            inner.seq += 1;
+            let id = inner.seq;
+            inner.pending.push_back(PendingOp {
+                id,
+                target: alias.to_string(),
+                blockers,
+                requested: Instant::now(),
+                status: PendingStatus::Pending,
+                note: None,
+            });
+            id
+        };
+        self.write_state_file().await;
+        id
+    }
+
+    pub async fn stop_preset(&self, alias: &str) -> Result<Phase> {
+        self.rt.stop(alias).await
+    }
+
+    // ------------------------------------------------------------------
+    // queue
+    // ------------------------------------------------------------------
+
+    /// Enqueue a request and await its grant. The grant pass runs on notify +
+    /// a 100 ms tick and fails waiters past `queue.max_wait_secs` (504), so
+    /// this always terminates. If the handler future is dropped (client
+    /// gone), the waiter is removed.
+    pub async fn wait_for_grant(&self, w: NewWaiter) -> Grant {
+        let (tx, rx) = oneshot::channel();
+        let id = {
+            let mut inner = self.inner.lock().await;
+            inner.seq += 1;
+            let id = inner.seq;
+            inner.waiters.push_back(Waiter {
+                id,
+                prefs: w.prefs,
+                tagged: w.tagged,
+                session: w.session,
+                turn: w.turn,
+                enqueued: Instant::now(),
+                tx,
+            });
+            id
+        };
+        self.notify.notify_waiters();
+
+        struct Cancel {
+            hub: Option<Arc<Hub>>,
+            id: u64,
+            done: std::cell::Cell<bool>,
+        }
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                if self.done.get() {
+                    return;
+                }
+                let Some(hub) = self.hub.clone() else { return };
+                let id = self.id;
+                tokio::spawn(async move {
+                    let mut inner = hub.inner.lock().await;
+                    if let Some(pos) = inner.waiters.iter().position(|w| w.id == id) {
+                        inner.waiters.remove(pos);
+                    }
+                });
+            }
+        }
+        let cancel = Cancel {
+            hub: self.arc(),
+            id,
+            done: std::cell::Cell::new(false),
+        };
+
+        let grant = rx.await.unwrap_or_else(|_| Grant::Failed(GrantFail {
+            status: 500,
+            code: "gateway".into(),
+            message: "grant channel closed".into(),
+        }));
+        cancel.done.set(true);
+        drop(cancel);
+        grant
+    }
+
+    /// One grant pass. Returns true when state changed (caller persists).
+    fn grant_pass(&self, inner: &mut Inner, phases: &HashMap<String, Phase>) -> bool {
+        let quiet = self.cfg.queue.quiet_timeout_secs;
+        let low_untagged = self.cfg.queue.untagged_priority == "low";
+        let max_wait = Duration::from_secs(self.cfg.queue.max_wait_secs);
+        let mut notified = false;
+        let any_active = inner.sessions.values().any(|s| s.active(quiet));
+        let mut i = 0;
+        while i < inner.waiters.len() {
+            // expiry (backstop for clients that vanished without disconnect
+            // detection firing)
+            if inner.waiters[i].enqueued.elapsed() > max_wait {
+                let w = inner.waiters.remove(i).unwrap();
+                let _ = w.tx.send(Grant::Failed(GrantFail {
+                    status: 504,
+                    code: "queue_timeout".into(),
+                    message: format!("no servable model within {} s", max_wait.as_secs()),
+                }));
+                notified = true;
+                continue;
+            }
+            // Q4 (literal): untagged requests dispatch only while no tracked
+            // session is active.
+            if low_untagged {
+                let w = &inner.waiters[i];
+                if !w.tagged && any_active {
+                    i += 1;
+                    continue;
+                }
+            }
+            // Candidates: turn affinity first (sticky while servable/eventual);
+            // fall back to the preference chain when the granted model is gone.
+            let (prefs, turn) = {
+                let w = &inner.waiters[i];
+                (w.prefs.clone(), w.turn.clone())
+            };
+            let mut cands: Vec<String> = Vec::new();
+            if let Some(turn) = &turn {
+                if let Some((aref, _)) = inner.affinity.get(turn) {
+                    match self.classify(aref, inner, phases) {
+                        Class::Servable | Class::Eventual => cands.push(aref.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            if cands.is_empty() {
+                cands = prefs.clone();
+            }
+            let mut servable: Option<String> = None;
+            let mut eventual = false;
+            let mut missing: Vec<String> = Vec::new();
+            let mut saw_disabled = false;
+            for c in &cands {
+                match self.classify(c, inner, phases) {
+                    Class::Servable => {
+                        servable = Some(c.clone());
+                        break;
+                    }
+                    Class::Eventual => eventual = true,
+                    Class::Unavailable => missing.push(c.clone()),
+                    Class::Disabled => saw_disabled = true,
+                    Class::Unknown => {}
+                }
+            }
+            if let Some(r) = servable {
+                let w = inner.waiters.remove(i).unwrap();
+                // Send first; account only on success (a dead receiver must
+                // not leak a slot).
+                if w.tx.send(Grant::Granted(r.clone())).is_ok() {
+                    *inner.in_flight.entry(r.clone()).or_default() += 1;
+                    if let Some(turn) = &w.turn {
+                        inner
+                            .affinity
+                            .insert(turn.clone(), (r.clone(), Instant::now()));
+                    }
+                    if let Some(sess) = &w.session {
+                        let s = inner
+                            .sessions
+                            .entry(sess.clone())
+                            .or_insert_with(|| Session {
+                                in_flight: 0,
+                                last_ref: None,
+                                last_finish: None,
+                                last_activity: Instant::now(),
+                            });
+                        s.in_flight += 1;
+                        s.last_ref = Some(r.clone());
+                        s.last_activity = Instant::now();
+                    }
+                    notified = true;
+                }
+                continue; // next waiter shifted into slot i
+            }
+            if eventual {
+                i += 1;
+                continue;
+            }
+            // No hope: fail the waiter.
+            let w = inner.waiters.remove(i).unwrap();
+            let fail = if !missing.is_empty() {
+                GrantFail {
+                    status: 503,
+                    code: "preset_not_running".into(),
+                    message: format!(
+                        "no servable model — not running: {}",
+                        missing.join(", ")
+                    ),
+                }
+            } else if saw_disabled {
+                GrantFail {
+                    status: 400,
+                    code: "model_disabled".into(),
+                    message: "requested models are disabled (enabled: false)".into(),
+                }
+            } else {
+                GrantFail {
+                    status: 400,
+                    code: "unknown_model".into(),
+                    message: format!(
+                        "requested models could not be resolved: {}",
+                        prefs.join(", ")
+                    ),
+                }
+            };
+            let _ = w.tx.send(Grant::Failed(fail));
+            notified = true;
+        }
+        notified
+    }
+
+    fn classify(
+        &self,
+        reference: &str,
+        inner: &Inner,
+        phases: &HashMap<String, Phase>,
+    ) -> Class {
+        if let Some(alias) = reference.strip_prefix("local:") {
+            let Some(p) = self.cfg.local.get(alias) else {
+                return Class::Unknown;
+            };
+            if !p.enabled {
+                return Class::Disabled;
+            }
+            return match phases.get(alias).copied() {
+                Some(Phase::Running) => {
+                    if inner.in_flight.get(reference).copied().unwrap_or(0) < p.concurrency.max(1)
+                    {
+                        Class::Servable
+                    } else {
+                        Class::Eventual
+                    }
+                }
+                Some(Phase::Starting) => Class::Eventual,
+                _ => Class::Unavailable,
+            };
+        }
+        if let Some((provider, alias)) = reference.split_once(':') {
+            if let Some(pv) = self.cfg.remote.get(provider) {
+                if let Some(m) = pv.models.get(alias) {
+                    if !m.enabled {
+                        return Class::Disabled;
+                    }
+                    let limit = m.concurrency.max(1);
+                    return if inner.in_flight.get(reference).copied().unwrap_or(0) < limit {
+                        Class::Servable
+                    } else {
+                        Class::Eventual
+                    };
+                }
+            }
+        }
+        Class::Unknown
+    }
+
+    /// Background grant loop: notify-driven + 100 ms tick.
+    pub async fn scheduler_loop(&self) {
+        loop {
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = self.rt.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            let phases = self.rt.phases().await;
+            let changed = {
+                let mut inner = self.inner.lock().await;
+                self.grant_pass(&mut inner, &phases)
+            };
+            if changed {
+                self.write_state_file().await;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // finish tracking + turns
+    // ------------------------------------------------------------------
+
+    /// Record a forwarded request's completion. `finish` = captured
+    /// `finish_reason` (`stop`/`tool_calls`/`error`/…), or `None` for
+    /// non-chat endpoints (systemone, embeddings, ocr/vision passthrough).
+    pub async fn record_finish(
+        &self,
+        session: Option<&str>,
+        turn: Option<&str>,
+        reference: &str,
+        finish: Option<&str>,
+    ) {
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(n) = inner.in_flight.get_mut(reference) {
+                *n = n.saturating_sub(1);
+            }
+            if let Some(sess) = session.and_then(|s| inner.sessions.get_mut(s)) {
+                sess.in_flight = sess.in_flight.saturating_sub(1);
+                sess.last_finish = finish.map(|f| f.to_string());
+                sess.last_activity = Instant::now();
+            }
+            if let Some(turn) = turn {
+                if finish == Some("stop") {
+                    inner.affinity.remove(turn);
+                }
+                if let Some(t) = inner.turns.get_mut(turn) {
+                    t.updated = Instant::now();
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Chat turn registry (POST /admin/turns). `models` = normalized refs the
+    /// turn needs (retention-gate layer 3). Turn ids must be globally unique
+    /// (chat sends uuids).
+    pub async fn turn_set(
+        &self,
+        session: &str,
+        turn: &str,
+        phase: &str,
+        models: Vec<String>,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        match phase {
+            "start" => {
+                inner.turns.insert(
+                    turn.to_string(),
+                    TurnRec {
+                        session: session.to_string(),
+                        turn: turn.to_string(),
+                        models,
+                        started: Instant::now(),
+                        updated: Instant::now(),
+                    },
+                );
+            }
+            "end" => {
+                inner.turns.remove(turn);
+                inner.affinity.retain(|k, _| k != turn);
+            }
+            other => bail!("unknown turn phase `{other}` (expected start|end)"),
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // retention gate + pending swaps
+    // ------------------------------------------------------------------
+
+    /// The retention gate for a blocker preset (PLAN Phase 3): opens when
+    /// 1. no in-flight completions on it,
+    /// 2. every tracked session on it is terminal or quiet ≥ quiet_timeout,
+    /// 3. no chat turn reported active that needs it.
+    /// A blocker that is not running has nothing to protect → open.
+    fn gate_open(
+        &self,
+        blocker: &str,
+        inner: &Inner,
+        phases: &HashMap<String, Phase>,
+    ) -> (bool, Vec<String>) {
+        let phase = phases.get(blocker).copied().unwrap_or(Phase::Stopped);
+        if !matches!(phase, Phase::Running | Phase::Starting) {
+            return (true, vec![]);
+        }
+        let r = format!("local:{blocker}");
+        let quiet = self.cfg.queue.quiet_timeout_secs;
+        let mut reasons = Vec::new();
+        if let Some(n) = inner.in_flight.get(&r).filter(|n| **n > 0) {
+            reasons.push(format!("{r}: {n} in-flight"));
+        }
+        if inner
+            .sessions
+            .values()
+            .any(|s| s.last_ref.as_deref() == Some(r.as_str()) && s.active(quiet))
+        {
+            reasons.push(format!("{r}: active session"));
+        }
+        if inner
+            .turns
+            .values()
+            .any(|t| t.models.iter().any(|m| m == &r))
+        {
+            reasons.push(format!("{r}: active chat turn"));
+        }
+        (reasons.is_empty(), reasons)
+    }
+
+    /// Background: execute pending swaps when the gate opens; fail them on
+    /// gate timeout. (Phase 3.15.)
+    pub async fn pending_swap_loop(&self) {
+        let Some(hub) = self.arc() else { return };
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let phases = hub.rt.phases().await;
+            let gate_timeout = Duration::from_secs(hub.cfg.queue.gate_timeout_secs);
+            let mut due: Vec<(u64, String, Vec<String>)> = Vec::new();
+            {
+                let mut inner = hub.inner.lock().await;
+                // Pass 1: decide (immutable borrow — gate_open takes &Inner).
+                #[derive(Clone, Copy, PartialEq)]
+                enum Act {
+                    Skip,
+                    Exec,
+                    Timeout,
+                }
+                let acts: Vec<(u64, Act)> = inner
+                    .pending
+                    .iter()
+                    .map(|op| {
+                        if op.status != PendingStatus::Pending {
+                            (op.id, Act::Skip)
+                        } else if op.requested.elapsed() > gate_timeout {
+                            (op.id, Act::Timeout)
+                        } else {
+                            // The union gate: every blocker must be evictable.
+                            let open = op.blockers.iter().all(|b| {
+                                hub.gate_open(b, &inner, &phases).0
+                            });
+                            (op.id, if open { Act::Exec } else { Act::Skip })
+                        }
+                    })
+                    .collect();
+                // Pass 2: apply.
+                for (id, act) in acts {
+                    let Some(op) = inner.pending.iter_mut().find(|o| o.id == id) else {
+                        continue;
+                    };
+                    match act {
+                        Act::Skip => {}
+                        Act::Timeout => {
+                            op.status = PendingStatus::Failed;
+                            op.note = Some("gate timeout".into());
+                        }
+                        Act::Exec => {
+                            op.status = PendingStatus::Executing;
+                            due.push((op.id, op.target.clone(), op.blockers.clone()));
+                        }
+                    }
+                }
+                // prune old finished ops
+                inner.pending.retain(|op| {
+                    !(matches!(op.status, PendingStatus::Done | PendingStatus::Failed)
+                        && op.requested.elapsed() > PENDING_PRUNE)
+                });
+                while inner.pending.len() > 50 {
+                    inner.pending.pop_front();
+                }
+            }
+            for (id, target, blockers) in due {
+                let h = hub.clone();
+                tokio::spawn(async move {
+                    let outcome: Result<()> = async {
+                        for blocker in &blockers {
+                            h.rt.stop(blocker).await?;
+                        }
+                        match h.rt.start(&target, 0).await? {
+                            SpawnOutcome::Running | SpawnOutcome::Starting => Ok(()),
+                            SpawnOutcome::WaitTimeout => {
+                                bail!("target `{target}`: wait expired")
+                            }
+                            SpawnOutcome::Error(e) => bail!("{e}"),
+                        }
+                    }
+                    .await;
+                    let mut inner = h.inner.lock().await;
+                    if let Some(op) = inner.pending.iter_mut().find(|o| o.id == id) {
+                        match outcome {
+                            Ok(()) => {
+                                op.status = PendingStatus::Done;
+                                op.note = Some(format!(
+                                    "swapped [{}] → {target}",
+                                    blockers.join(", ")
+                                ));
+                            }
+                            Err(e) => {
+                                op.status = PendingStatus::Failed;
+                                op.note = Some(e.to_string());
+                            }
+                        }
+                    }
+                    drop(inner);
+                    h.write_state_file().await;
+                });
+            }
+        }
+    }
+
+    /// Background: expire idle sessions, stale affinity, dead turn records.
+    /// (Phase 3.14 sweeper; Q2-b quiet release.)
+    pub async fn sweeper_loop(&self) {
+        let quiet = self.cfg.queue.quiet_timeout_secs;
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut inner = self.inner.lock().await;
+            inner
+                .sessions
+                .retain(|_, s| s.in_flight > 0 || s.last_activity.elapsed().as_secs() < quiet * 4);
+            let stale_affinity: Vec<String> = inner
+                .affinity
+                .iter()
+                .filter(|(_, (_, at))| at.elapsed().as_secs() >= quiet)
+                .map(|(turn, _)| turn.clone())
+                .collect();
+            for turn in stale_affinity {
+                if !inner.turns.contains_key(&turn) {
+                    inner.affinity.remove(&turn);
+                }
+            }
+            inner
+                .turns
+                .retain(|_, t| t.updated.elapsed() < TURN_EXPIRY);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // state
+    // ------------------------------------------------------------------
+
+    pub async fn state_snapshot(&self) -> serde_json::Value {
+        let presets = self.rt.snapshot().await;
+        let phases = self.rt.phases().await;
+        let inner = self.inner.lock().await;
+        let quiet = self.cfg.queue.quiet_timeout_secs;
+
+        let preset_json: Vec<serde_json::Value> = presets
+            .iter()
+            .map(|p| {
+                let r = format!("local:{}", p.alias);
+                json!({
+                    "alias": p.alias, "phase": p.phase.as_str(), "pid": p.pid,
+                    "host": p.host, "port": p.port, "enabled": p.enabled,
+                    "concurrency": p.concurrency, "context_window": p.context_window,
+                    "server_process": p.server_process,
+                    "exclusive": self.cfg.local.get(&p.alias).map(|c| c.exclusive).unwrap_or(false),
+                    "in_flight": inner.in_flight.get(&r).copied().unwrap_or(0),
+                    "uptime_secs": p.uptime_secs, "last_error": p.last_error,
+                    "restarts": p.restarts, "log": p.log,
+                })
+            })
+            .collect();
+
+        let mut models: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for p in &presets {
+            let r = format!("local:{}", p.alias);
+            models.insert(
+                r.clone(),
+                json!({
+                    "kind": "local", "enabled": p.enabled, "limit": p.concurrency,
+                    "in_flight": inner.in_flight.get(&r).copied().unwrap_or(0),
+                    "context_window": p.context_window,
+                }),
+            );
+        }
+        for (pname, pv) in self.cfg.remote.iter() {
+            for (alias, m) in pv.models.iter() {
+                let r = format!("{pname}:{alias}");
+                models.insert(
+                    r.clone(),
+                    json!({
+                        "kind": "remote", "enabled": m.enabled, "limit": m.concurrency,
+                        "in_flight": inner.in_flight.get(&r).copied().unwrap_or(0),
+                        "context_window": m.context_window,
+                    }),
+                );
+            }
+        }
+        let mut waiting: BTreeMap<String, usize> = BTreeMap::new();
+        for w in inner.waiters.iter() {
+            for p in &w.prefs {
+                *waiting.entry(p.clone()).or_default() += 1;
+            }
+        }
+        for (k, v) in &waiting {
+            if let Some(obj) = models.get_mut(k) {
+                if let Some(o) = obj.as_object_mut() {
+                    o.insert("waiting".into(), json!(v));
+                }
+            }
+        }
+
+        let sessions: serde_json::Map<String, serde_json::Value> = inner
+            .sessions
+            .iter()
+            .map(|(sid, s)| {
+                (
+                    sid.clone(),
+                    json!({
+                        "last_ref": s.last_ref,
+                        "last_finish": s.last_finish,
+                        "in_flight": s.in_flight,
+                        "active": s.active(quiet),
+                        "idle_secs": s.last_activity.elapsed().as_secs(),
+                    }),
+                )
+            })
+            .collect();
+
+        let turns: Vec<serde_json::Value> = inner
+            .turns
+            .values()
+            .map(|t| {
+                json!({
+                    "session": t.session, "turn": t.turn, "models": t.models,
+                    "started_secs_ago": t.started.elapsed().as_secs(),
+                    "updated_secs_ago": t.updated.elapsed().as_secs(),
+                })
+            })
+            .collect();
+
+        let gates: Vec<serde_json::Value> = self
+            .cfg
+            .local
+            .keys()
+            .map(|alias| {
+                // `open` is the preset's own protection state (a running hot
+                // preset reads closed) — the UI/observability contract.
+                // `blockers` lists what an admin start of this alias would
+                // wait on (same-port holders, or — for exclusive targets and
+                // exclusive blockers — the wider eviction set); the
+                // gate-timed swap path evaluates the union gate over those.
+                let (open, reasons) = self.gate_open(alias, &inner, &phases);
+                json!({
+                    "preset": alias,
+                    "ref": format!("local:{alias}"),
+                    "open": open,
+                    "blockers": self.blockers_for(alias, &phases),
+                    "closed_because": reasons,
+                })
+            })
+            .collect();
+
+        let pending: Vec<serde_json::Value> = inner
+            .pending
+            .iter()
+            .rev()
+            .take(50)
+            .map(|op| {
+                json!({
+                    "id": op.id, "target": op.target, "blockers": op.blockers,
+                    "blocker": op.blockers.first(),
+                    "requested_secs_ago": op.requested.elapsed().as_secs(),
+                    "status": format!("{:?}", op.status).to_lowercase(),
+                    "note": op.note,
+                })
+            })
+            .collect();
+
+        json!({
+            "service": "aigw",
+            "uptime_secs": self.started_secs(),
+            "default_model": self.cfg.default_model,
+            "presets": preset_json,
+            "pending_swaps": pending,
+            "models": models,
+            "queue": {
+                "waiting": inner.waiters.len(),
+                "max_wait_secs": self.cfg.queue.max_wait_secs,
+                "quiet_timeout_secs": quiet,
+                "keep_warm_secs": self.cfg.queue.keep_warm_secs,
+                "gate_timeout_secs": self.cfg.queue.gate_timeout_secs,
+                "untagged_priority": self.cfg.queue.untagged_priority,
+                "per_model_waiting": waiting,
+            },
+            "sessions": sessions,
+            "turns": turns,
+            "gates": gates,
+        })
+    }
+
+    fn started_secs(&self) -> u64 {
+        self.created.elapsed().as_secs()
+    }
+
+    pub async fn write_state_file(&self) {
+        let snap = self.state_snapshot().await;
+        let _ = std::fs::write(
+            self.cache_dir.join("aigw-state.json"),
+            serde_json::to_string_pretty(&snap).unwrap_or_default(),
+        );
+    }
+}
