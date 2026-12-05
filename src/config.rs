@@ -50,6 +50,10 @@ pub struct RawAuth {
     /// when empty (parity with the bun aigw's `.env`).
     #[serde(default)]
     pub lan_key_env: Option<String>,
+    /// Verbatim LAN key (mode-600 file, same as upstream keys). Last resort
+    /// after both env vars; lets the config be the single source of secrets.
+    #[serde(default)]
+    pub lan_key: Option<String>,
     /// Peers that need no Bearer key (real socket peer address).
     #[serde(default)]
     pub no_key_peers: Option<Vec<String>>,
@@ -239,11 +243,23 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthConfig {
     pub lan_key_env: String,
+    pub lan_key: Option<String>,
     pub no_key_peers: Vec<String>,
     pub allowed_cidrs: Vec<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("lan_key_env", &self.lan_key_env)
+            .field("lan_key", &self.lan_key.as_ref().map(|_| "[redacted]"))
+            .field("no_key_peers", &self.no_key_peers)
+            .field("allowed_cidrs", &self.allowed_cidrs)
+            .finish()
+    }
 }
 
 impl Config {
@@ -277,6 +293,7 @@ impl Config {
                 .auth
                 .lan_key_env
                 .unwrap_or_else(|| "AIGW_LAN_KEY".to_string()),
+            lan_key: raw.auth.lan_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             // IPv4-only deployment: no ::1 default.
             no_key_peers: raw
                 .auth
@@ -454,20 +471,24 @@ impl Config {
         }
     }
 
-    /// The LAN key: env var named by `auth.lan_key_env`, falling back to
-    /// `LLM_PROXY_API_KEY` (parity with the bun aigw `.env`).
+    /// The LAN key: env var named by `auth.lan_key_env`, then
+    /// `LLM_PROXY_API_KEY`, then the verbatim `auth.lan_key` (config file).
     pub fn lan_key(&self) -> Option<String> {
-        let from_cfg = std::env::var(self.auth.lan_key_env.trim())
+        let from_env = std::env::var(self.auth.lan_key_env.trim())
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if from_cfg.is_some() {
-            return from_cfg;
+        if from_env.is_some() {
+            return from_env;
         }
-        std::env::var("LLM_PROXY_API_KEY")
+        let fallback = std::env::var("LLM_PROXY_API_KEY")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        if fallback.is_some() {
+            return fallback;
+        }
+        self.auth.lan_key.clone()
     }
 }
 

@@ -1,6 +1,5 @@
-# AI Gateway — OpenAI-compatible LAN gateway (Rust).
-# Config: ~/.config/aigw/config.yaml (seeded from inference + agl configs).
-# Logs: journalctl --user -u aigw -f
+# AI Gateway — OpenAI-compatible LAN gateway
+# Config: ~/.config/aigw/config.yaml
 
 [Unit]
 Description=aigw - OpenAI-compatible LAN inference gateway
@@ -14,7 +13,6 @@ ExecStart=@REPO@/target/release/aigw run
 Restart=on-failure
 RestartSec=3
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=-@REPO@/.env
 
 [Install]
 WantedBy=default.target

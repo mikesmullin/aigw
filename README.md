@@ -34,12 +34,22 @@ exclusive with *all* others (VRAM-hungry LLMs).
 cargo build --release
 # manual:
 ./target/release/aigw run
-# under systemd (as the service user):
-bash scripts/install-systemd.sh
+```
+
+## Install as a user systemd service
+
+```sh
+ROOT=/workspace/aigw                      # the checkout
+UNIT_DIR=~/.config/systemd/user
+mkdir -p "$UNIT_DIR"
+sed "s|@REPO@|$ROOT|g" "$ROOT/systemd/aigw.service" > "$UNIT_DIR/aigw.service"
+systemctl --user daemon-reload
+systemctl --user enable --now aigw.service
 journalctl --user -u aigw -f
 ```
 
 Env: `AIGW_CONFIG_PATH` (default `~/.config/aigw/config.yaml`),
-`AIGW_CACHE_DIR`, `AIGW_ENV_FILE`/CWD `.env` (LAN key fallback
-`LLM_PROXY_API_KEY`). Loopback + own-LAN peers skip the Bearer key
+`AIGW_CACHE_DIR`. No `.env` file: all secrets live in the mode-600 config
+(`remote:…apiKey`, `auth.lan_key`; `auth.lan_key_env`/`LLM_PROXY_API_KEY` remain
+as env overrides). Loopback + own-LAN peers skip the Bearer key
 (`no_key_peers`); everyone else needs it + a listed CIDR.
