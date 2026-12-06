@@ -726,3 +726,30 @@ async fn health_probe(http: &reqwest::Client, host: &str, port: u16, path: &str)
         _ => false,
     }
 }
+
+pub fn tail_lines(path: &Path, n: usize) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut pos = file.metadata()?.len();
+    const CHUNK: u64 = 16 * 1024;
+    const MAX_READ: usize = 4 * 1024 * 1024;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut read = 0usize;
+    let mut newlines = 0usize;
+    while pos > 0 && read < MAX_READ && newlines <= n {
+        let step = CHUNK.min(pos);
+        pos -= step;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut chunk = vec![0u8; step as usize];
+        file.read_exact(&mut chunk)?;
+        read += chunk.len();
+        newlines += chunk.iter().filter(|b| **b == b'\n').count();
+        chunks.push(chunk);
+    }
+    chunks.reverse();
+    let buf: Vec<u8> = chunks.concat();
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    Ok(lines[start..].join("\n"))
+}

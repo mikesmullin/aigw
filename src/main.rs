@@ -7,6 +7,7 @@
 mod config;
 mod err;
 mod hub;
+mod metrics;
 mod runtime;
 mod seed;
 mod server;

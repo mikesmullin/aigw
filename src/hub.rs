@@ -181,6 +181,10 @@ impl Hub {
         &self.rt
     }
 
+    pub fn preset_aliases(&self) -> Vec<String> {
+        self.cfg.local.keys().cloned().collect()
+    }
+
     pub fn http(&self) -> reqwest::Client {
         self.rt.http.clone()
     }
@@ -939,6 +943,38 @@ impl Hub {
 
     fn started_secs(&self) -> u64 {
         self.created.elapsed().as_secs()
+    }
+
+    pub async fn metrics_gauges(&self) -> (u64, Vec<(String, usize, usize)>) {
+        let inner = self.inner.lock().await;
+        let mut refs: BTreeMap<String, usize> = BTreeMap::new();
+        for alias in self.cfg.local.keys() {
+            refs.insert(format!("local:{alias}"), 0);
+        }
+        for (pname, pv) in self.cfg.remote.iter() {
+            for alias in pv.models.keys() {
+                refs.insert(format!("{pname}:{alias}"), 0);
+            }
+        }
+        let mut waiting: BTreeMap<String, usize> = BTreeMap::new();
+        for w in inner.waiters.iter() {
+            for p in &w.prefs {
+                *waiting.entry(p.clone()).or_default() += 1;
+            }
+        }
+        let rows = refs
+            .into_keys()
+            .map(|r| {
+                let in_flight = inner.in_flight.get(&r).copied().unwrap_or(0);
+                let waiting = waiting.get(&r).copied().unwrap_or(0);
+                (r, in_flight, waiting)
+            })
+            .collect();
+        (self.started_secs(), rows)
+    }
+
+    pub fn log_path(&self, alias: &str) -> PathBuf {
+        self.rt.log_path(alias)
     }
 
     pub async fn write_state_file(&self) {

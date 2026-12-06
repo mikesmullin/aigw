@@ -198,6 +198,9 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/admin/presets/{name}/stop", post(admin_stop))
         .route("/admin/turns", post(admin_turns))
         .route("/state", get(state))
+        .route("/metrics", get(metrics))
+        .route("/logs", get(logs_index))
+        .route("/logs/{alias}", get(log_tail))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(CorsLayer::permissive())
@@ -667,6 +670,93 @@ async fn state(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
         return e.into_response();
     }
     Json(hub.state_snapshot().await).into_response()
+}
+
+async fn metrics(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+        return e.into_response();
+    }
+    let (uptime, models) = hub.metrics_gauges().await;
+    let mut body = crate::metrics::host_text();
+    body.push_str(&crate::metrics::service_text(uptime, &models));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn logs_index(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+        return e.into_response();
+    }
+    let rows: Vec<Value> = hub
+        .preset_aliases()
+        .into_iter()
+        .map(|alias| {
+            let path = hub.log_path(&alias);
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            json!({
+                "alias": alias,
+                "path": path.to_string_lossy(),
+                "exists": path.is_file(),
+                "bytes": bytes,
+            })
+        })
+        .collect();
+    Json(json!({"logs": rows})).into_response()
+}
+
+async fn log_tail(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
+    Path(alias): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+        return e.into_response();
+    }
+    if !hub.preset_aliases().iter().any(|a| *a == alias) {
+        return ApiError::new(
+            404,
+            "unknown_preset",
+            format!("unknown preset `{alias}`"),
+        )
+        .into_response();
+    }
+    let lines: usize = q
+        .get("lines")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200)
+        .clamp(1, 2000);
+    let path = hub.log_path(&alias);
+    if !path.is_file() {
+        return ApiError::new(
+            404,
+            "no_log",
+            format!("preset `{alias}` has no log yet (never started)"),
+        )
+        .into_response();
+    }
+    match crate::runtime::tail_lines(&path, lines) {
+        Ok(text) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+        Err(e) => ApiError::new(500, "log_read_failed", e.to_string()).into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
