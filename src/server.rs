@@ -288,16 +288,21 @@ async fn models(
 
 /// Resolve the preference chain from `x-aigw-model` (pipe-separated) or the
 /// body `model`; `default` and aliases resolve through the config catalog.
-fn resolve_prefs(
-    cfg: &Config,
+async fn resolve_prefs(
+    hub: &Hub,
     headers: &HeaderMap,
     body_model: Option<&str>,
 ) -> (Vec<String>, Option<ApiError>) {
+    let cfg = &hub.cfg;
     let requested = body_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("default")
         .to_string();
+    let default_ref = hub
+        .running_default()
+        .await
+        .or_else(|| cfg.default_model.clone());
     let prefs_raw: Vec<String> = match header_str(headers, "x-aigw-model") {
         Some(h) => h
             .split('|')
@@ -308,7 +313,24 @@ fn resolve_prefs(
     };
     let mut prefs: Vec<String> = Vec::new();
     for p in &prefs_raw {
-        match cfg.resolve_ref(p) {
+        let target = if p == "default" {
+            match default_ref.as_deref() {
+                Some(d) => d.to_string(),
+                None => {
+                    return (
+                        vec![],
+                        Some(ApiError::new(
+                            400,
+                            "unknown_model",
+                            "no default_model configured",
+                        )),
+                    )
+                }
+            }
+        } else {
+            p.clone()
+        };
+        match cfg.resolve_ref(&target) {
             Ok(r) => {
                 let s = r.reference();
                 if !prefs.contains(&s) {
@@ -319,7 +341,12 @@ fn resolve_prefs(
         }
     }
     if prefs.is_empty() {
-        match cfg.resolve_ref(&requested) {
+        let target = if requested == "default" {
+            default_ref.clone().unwrap_or(requested.clone())
+        } else {
+            requested.clone()
+        };
+        match cfg.resolve_ref(&target) {
             Ok(r) => prefs.push(r.reference()),
             Err(e) => {
                 return (
@@ -359,7 +386,8 @@ async fn chat(
         .filter(|s| !s.is_empty())
         .unwrap_or("default")
         .to_string();
-    let (prefs, err) = resolve_prefs(&hub.cfg, &headers, body_json.get("model").and_then(Value::as_str));
+    let (prefs, err) =
+        resolve_prefs(&hub, &headers, body_json.get("model").and_then(Value::as_str)).await;
     if let Some(e) = err {
         return e.into_response();
     }
@@ -405,7 +433,8 @@ async fn embeddings(
             return ApiError::new(400, "invalid_json", "request body must be valid JSON").into_response()
         }
     };
-    let (prefs, err) = resolve_prefs(&hub.cfg, &headers, body_json.get("model").and_then(Value::as_str));
+    let (prefs, err) =
+        resolve_prefs(&hub, &headers, body_json.get("model").and_then(Value::as_str)).await;
     if let Some(e) = err {
         return e.into_response();
     }

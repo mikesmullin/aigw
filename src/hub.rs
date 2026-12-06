@@ -973,6 +973,17 @@ impl Hub {
         (self.started_secs(), rows)
     }
 
+    pub async fn running_default(&self) -> Option<String> {
+        let phases = self.rt.phases().await;
+        self.cfg
+            .local
+            .iter()
+            .find(|(alias, p)| {
+                p.enabled && p.llm && matches!(phases.get(*alias), Some(Phase::Running))
+            })
+            .map(|(alias, _)| format!("local:{alias}"))
+    }
+
     pub fn log_path(&self, alias: &str) -> PathBuf {
         self.rt.log_path(alias)
     }

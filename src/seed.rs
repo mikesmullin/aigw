@@ -113,6 +113,14 @@ pub fn run(opts: &SeedOpts) -> Result<()> {
                 p.push((vstr("context_window"), cw));
             }
             p.push((vstr("concurrency"), vint(1)));
+            let slot = profile
+                .iter()
+                .find(|(fk, _)| fk.as_str() == Some("slot"))
+                .and_then(|(_, sv)| sv.as_str())
+                .unwrap_or("llm");
+            if slot.eq_ignore_ascii_case("llm") {
+                p.push((vstr("llm"), Value::Bool(true)));
+            }
             let args = profile
                 .iter()
                 .find(|(fk, _)| fk.as_str() == Some("args"))

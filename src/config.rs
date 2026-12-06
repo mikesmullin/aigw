@@ -133,6 +133,8 @@ pub struct RawLocalPreset {
     /// them; starting anything else while one runs swaps it out.
     #[serde(default)]
     pub exclusive: Option<bool>,
+    #[serde(default)]
+    pub llm: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -212,6 +214,7 @@ pub struct LocalPreset {
     pub port: u16,
     /// See `RawLocalPreset::exclusive`.
     pub exclusive: bool,
+    pub llm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +387,7 @@ impl Config {
                     host,
                     port,
                     exclusive: lp.exclusive.unwrap_or(false),
+                    llm: lp.llm.unwrap_or(false),
                 },
             );
         }
