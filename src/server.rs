@@ -197,6 +197,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/admin/presets/{name}/start", post(admin_start))
         .route("/admin/presets/{name}/stop", post(admin_stop))
         .route("/admin/turns", post(admin_turns))
+        .route("/admin/abort", post(admin_abort))
         .route("/state", get(state))
         .route("/metrics", get(metrics))
         .route("/logs", get(logs_index))
@@ -406,8 +407,8 @@ async fn chat(
         })
         .await;
     match grant {
-        Grant::Granted(reference) => {
-            upstream::forward_chat(hub, &reference, body_json, &display, session, turn).await
+        Grant::Granted(slot) => {
+            upstream::forward_chat(hub, slot, body_json, &display, session, turn).await
         }
         Grant::Failed(f) => ApiError::new(f.status, f.code, f.message).into_response(),
     }
@@ -450,8 +451,8 @@ async fn embeddings(
         })
         .await;
     match grant {
-        Grant::Granted(reference) => {
-            upstream::forward_embeddings(hub, &reference, body_json, session, turn).await
+        Grant::Granted(slot) => {
+            upstream::forward_embeddings(hub, slot, body_json, session, turn).await
         }
         Grant::Failed(f) => ApiError::new(f.status, f.code, f.message).into_response(),
     }
@@ -521,10 +522,19 @@ async fn systemone(
         })
         .await;
     match grant {
-        Grant::Granted(_) => {
+        Grant::Granted(slot) => {
             let ct = headers.get(header::CONTENT_TYPE).cloned();
-            upstream::forward_passthrough(hub, &reference, Method::POST, "/v1/systemone", bytes, ct, session, turn)
-                .await
+            upstream::forward_passthrough(
+                hub,
+                slot,
+                Method::POST,
+                "/v1/systemone",
+                bytes,
+                ct,
+                session,
+                turn,
+            )
+            .await
         }
         Grant::Failed(f) => ApiError::new(f.status, f.code, f.message).into_response(),
     }
@@ -578,10 +588,9 @@ async fn local_proxy(
         })
         .await;
     match grant {
-        Grant::Granted(_) => {
+        Grant::Granted(slot) => {
             let ct = headers.get(header::CONTENT_TYPE).cloned();
-            upstream::forward_passthrough(hub, &reference, method, &rest, bytes, ct, session, turn)
-                .await
+            upstream::forward_passthrough(hub, slot, method, &rest, bytes, ct, session, turn).await
         }
         Grant::Failed(f) => ApiError::new(f.status, f.code, f.message).into_response(),
     }
@@ -641,6 +650,43 @@ async fn admin_stop(
         Ok(phase) => Json(json!({"status": phase.as_str(), "preset": name})).into_response(),
         Err(e) => ApiError::new(400, "stop_failed", e.to_string()).into_response(),
     }
+}
+
+async fn admin_abort(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    req: axum::http::Request<axum::body::Body>,
+) -> Response {
+    let body = req.into_body();
+    if let Err(e) = require_loopback(peer.0) {
+        return e.into_response();
+    }
+    let bytes = match read_body(body).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
+    let v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return ApiError::new(400, "invalid_json", "request body must be valid JSON")
+                .into_response()
+        }
+    };
+    let session = v
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(session) = session else {
+        return ApiError::new(400, "session_required", "`session` is required").into_response();
+    };
+    let turn = v
+        .get("turn")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let released = hub.abort_session(session, turn).await;
+    axum::Json(json!({ "ok": true, "session": session, "released": released })).into_response()
 }
 
 async fn admin_turns(

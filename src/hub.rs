@@ -34,11 +34,43 @@ pub struct GrantFail {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
 pub enum Grant {
-    /// Granted model reference (`local:<alias>` / `<provider>:<alias>`).
-    Granted(String),
+    /// Granted slot: holds the model reference (`local:<alias>` /
+    /// `<provider>:<alias>`) and releases its in-flight slot on drop.
+    Granted(Granted),
     Failed(GrantFail),
+}
+
+/// One granted in-flight slot. Dropping it returns the slot to the model, so
+/// every exit from a forwarded request releases — early return, error, panic,
+/// or a handler future dropped when the client goes away.
+///
+/// The slot lives in `Inner::live` under its id and is released by *removal*
+/// from that map, so a release is idempotent: whichever of the three events
+/// arrives first wins, and the rest are no-ops.
+///   - the ticket drops (request finished, errored, or its handler was dropped)
+///   - the preset is lost (stopped, crashed, swapped out) — `forget_preset`
+///   - the client says it aborted the turn (`/admin/abort`) — `abort_session`
+pub struct Granted {
+    hub: Option<Arc<Hub>>,
+    pub reference: String,
+    id: u64,
+}
+
+impl Granted {
+    fn new(hub: Option<Arc<Hub>>, reference: String, id: u64) -> Self {
+        Granted { hub, reference, id }
+    }
+}
+
+impl Drop for Granted {
+    fn drop(&mut self) {
+        let Some(hub) = self.hub.clone() else { return };
+        let id = self.id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { hub.release(id).await });
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +138,12 @@ impl Session {
     }
 }
 
+struct LiveSlot {
+    reference: String,
+    session: Option<String>,
+    turn: Option<String>,
+}
+
 struct TurnRec {
     session: String,
     turn: String,
@@ -127,6 +165,10 @@ struct Inner {
     seq: u64,
     pending: VecDeque<PendingOp>,
     in_flight: HashMap<String, usize>,
+    /// Every live granted slot, by ticket id (see `Granted`).
+    live: HashMap<u64, LiveSlot>,
+    /// Preset phases as of the last grant pass (lost-preset detection).
+    last_phases: HashMap<String, Phase>,
     waiters: VecDeque<Waiter>,
     /// turn -> (granted reference, last grant time)
     affinity: HashMap<String, (String, Instant)>,
@@ -157,6 +199,8 @@ impl Hub {
                 seq: 0,
                 pending: VecDeque::new(),
                 in_flight: HashMap::new(),
+                live: HashMap::new(),
+                last_phases: HashMap::new(),
                 waiters: VecDeque::new(),
                 affinity: HashMap::new(),
                 sessions: HashMap::new(),
@@ -422,29 +466,44 @@ impl Hub {
             if let Some(r) = servable {
                 let w = inner.waiters.remove(i).unwrap();
                 // Send first; account only on success (a dead receiver must
-                // not leak a slot).
-                if w.tx.send(Grant::Granted(r.clone())).is_ok() {
-                    *inner.in_flight.entry(r.clone()).or_default() += 1;
-                    if let Some(turn) = &w.turn {
-                        inner
-                            .affinity
-                            .insert(turn.clone(), (r.clone(), Instant::now()));
+                // not leak a slot, so a failed send hands the ticket back
+                // before it was ever registered).
+                inner.seq += 1;
+                let id = inner.seq;
+                let slot = Granted::new(self.arc(), r.clone(), id);
+                match w.tx.send(Grant::Granted(slot)) {
+                    Ok(()) => {
+                        inner.live.insert(
+                            id,
+                            LiveSlot {
+                                reference: r.clone(),
+                                session: w.session.clone(),
+                                turn: w.turn.clone(),
+                            },
+                        );
+                        *inner.in_flight.entry(r.clone()).or_default() += 1;
+                        if let Some(turn) = &w.turn {
+                            inner
+                                .affinity
+                                .insert(turn.clone(), (r.clone(), Instant::now()));
+                        }
+                        if let Some(sess) = &w.session {
+                            let s = inner
+                                .sessions
+                                .entry(sess.clone())
+                                .or_insert_with(|| Session {
+                                    in_flight: 0,
+                                    last_ref: None,
+                                    last_finish: None,
+                                    last_activity: Instant::now(),
+                                });
+                            s.in_flight += 1;
+                            s.last_ref = Some(r.clone());
+                            s.last_activity = Instant::now();
+                        }
+                        notified = true;
                     }
-                    if let Some(sess) = &w.session {
-                        let s = inner
-                            .sessions
-                            .entry(sess.clone())
-                            .or_insert_with(|| Session {
-                                in_flight: 0,
-                                last_ref: None,
-                                last_finish: None,
-                                last_activity: Instant::now(),
-                            });
-                        s.in_flight += 1;
-                        s.last_ref = Some(r.clone());
-                        s.last_activity = Instant::now();
-                    }
-                    notified = true;
+                    Err(_) => {}
                 }
                 continue; // next waiter shifted into slot i
             }
@@ -540,7 +599,8 @@ impl Hub {
             let phases = self.rt.phases().await;
             let changed = {
                 let mut inner = self.inner.lock().await;
-                self.grant_pass(&mut inner, &phases)
+                let forgot = self.forget_lost_presets(&mut inner, &phases);
+                forgot | self.grant_pass(&mut inner, &phases)
             };
             if changed {
                 self.write_state_file().await;
@@ -555,6 +615,11 @@ impl Hub {
     /// Record a forwarded request's completion. `finish` = captured
     /// `finish_reason` (`stop`/`tool_calls`/`error`/…), or `None` for
     /// non-chat endpoints (systemone, embeddings, ocr/vision passthrough).
+    ///
+    /// The in-flight slot itself is held by the `Granted` ticket handed out at
+    /// grant time and released when it drops — never here, so a request whose
+    /// handler was dropped or whose exit path skipped this call still returns
+    /// its slot.
     pub async fn record_finish(
         &self,
         session: Option<&str>,
@@ -564,11 +629,8 @@ impl Hub {
     ) {
         {
             let mut inner = self.inner.lock().await;
-            if let Some(n) = inner.in_flight.get_mut(reference) {
-                *n = n.saturating_sub(1);
-            }
+            let _ = reference;
             if let Some(sess) = session.and_then(|s| inner.sessions.get_mut(s)) {
-                sess.in_flight = sess.in_flight.saturating_sub(1);
                 sess.last_finish = finish.map(|f| f.to_string());
                 sess.last_activity = Instant::now();
             }
@@ -582,6 +644,103 @@ impl Hub {
             }
         }
         self.notify.notify_waiters();
+    }
+
+    /// Return a granted slot. Removal from `live` is the release, so this is
+    /// idempotent: a slot already dropped with its preset, or already released
+    /// by an abort, is simply not there.
+    async fn release(&self, id: u64) {
+        {
+            let mut inner = self.inner.lock().await;
+            let Some(slot) = inner.live.remove(&id) else { return };
+            Self::uncount(&mut inner, &slot);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn uncount(inner: &mut Inner, slot: &LiveSlot) {
+        if let Some(n) = inner.in_flight.get_mut(&slot.reference) {
+            *n = n.saturating_sub(1);
+        }
+        if let Some(sess) = slot.session.as_deref().and_then(|s| inner.sessions.get_mut(s)) {
+            sess.in_flight = sess.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// The client says it aborted this session's work (Composer Stop). Release
+    /// every slot still attributed to it — the counter otherwise stays taken
+    /// until aigw next writes to a client that is no longer reading.
+    pub async fn abort_session(&self, session: &str, turn: Option<&str>) -> usize {
+        let released = {
+            let mut inner = self.inner.lock().await;
+            let ids: Vec<u64> = inner
+                .live
+                .iter()
+                .filter(|(_, s)| {
+                    s.session.as_deref() == Some(session)
+                        && turn.map(|t| s.turn.as_deref() == Some(t)).unwrap_or(true)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ids {
+                if let Some(slot) = inner.live.remove(id) {
+                    Self::uncount(&mut inner, &slot);
+                }
+            }
+            ids.len()
+        };
+        if released > 0 {
+            self.notify.notify_waiters();
+        }
+        released
+    }
+
+    /// A preset left `Running`: everything granted against it died with it, so
+    /// clear its count, drop the tickets, and drop the evidence that would
+    /// otherwise keep it looking busy (turn affinity, session activity).
+    /// Returns true when something was released.
+    fn forget_preset(&self, inner: &mut Inner, alias: &str) -> bool {
+        let reference = format!("local:{alias}");
+        let released = inner.in_flight.remove(&reference).unwrap_or(0);
+        let ids: Vec<u64> = inner
+            .live
+            .iter()
+            .filter(|(_, s)| s.reference == reference)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            inner.live.remove(&id);
+        }
+        inner.affinity.retain(|_, (r, _)| r != &reference);
+        for s in inner
+            .sessions
+            .values_mut()
+            .filter(|s| s.last_ref.as_deref() == Some(reference.as_str()))
+        {
+            s.in_flight = 0;
+            s.last_finish = Some("error".into());
+            s.last_activity = Instant::now();
+        }
+        released > 0
+    }
+
+    /// Compare this pass's phases with the previous one and forget every preset
+    /// that stopped, crashed, or was swapped out since. Catches the toolbar
+    /// Stop/Start, a Composer stop that takes the model down, a crash, and a
+    /// gate-timed swap — one path, no per-caller wiring.
+    fn forget_lost_presets(
+        &self,
+        inner: &mut Inner,
+        phases: &HashMap<String, Phase>,
+    ) -> bool {
+        let mut released = false;
+        for (alias, phase) in phases {
+            let prev = inner.last_phases.insert(alias.clone(), *phase);
+            if matches!(prev, Some(Phase::Running)) && !matches!(phase, Phase::Running) {
+                released |= self.forget_preset(inner, alias);
+            }
+        }
+        released
     }
 
     /// Chat turn registry (POST /admin/turns). `models` = normalized refs the

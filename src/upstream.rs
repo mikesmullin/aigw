@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::config::ResolvedRef;
 use crate::err::ApiError;
-use crate::hub::Hub;
+use crate::hub::{Granted, Hub};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireKind {
@@ -141,17 +141,24 @@ fn send_request(
 
 pub async fn forward_chat(
     hub: Arc<Hub>,
-    reference: &str,
+    slot: Granted,
     mut body: Value,
     display: &str,
     session: Option<String>,
     turn: Option<String>,
 ) -> Response {
+    let reference = slot.reference.as_str();
     let wire = match wire_for(&hub, reference) {
         Ok(w) => w,
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+                .await;
+            return e.into_response();
+        }
     };
     if !apply_wire(&mut body, &wire) {
+        hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+            .await;
         return ApiError::new(
             400,
             "invalid_json",
@@ -193,20 +200,21 @@ pub async fn forward_chat(
             .into_response();
     }
     if stream_wanted {
-        forward_sse(hub, resp, reference, display.to_string(), session, turn).await
+        forward_sse(hub, resp, slot, display.to_string(), session, turn).await
     } else {
-        forward_json(hub, resp, reference, display.to_string(), session, turn).await
+        forward_json(hub, resp, slot, display.to_string(), session, turn).await
     }
 }
 
 async fn forward_json(
     hub: Arc<Hub>,
     resp: reqwest::Response,
-    reference: &str,
+    slot: Granted,
     display: String,
     session: Option<String>,
     turn: Option<String>,
 ) -> Response {
+    let reference = slot.reference.as_str();
     let status = resp.status();
     let ct = resp
         .headers()
@@ -246,15 +254,16 @@ async fn forward_json(
 async fn forward_sse(
     hub: Arc<Hub>,
     resp: reqwest::Response,
-    reference: &str,
+    slot: Granted,
     display: String,
     session: Option<String>,
     turn: Option<String>,
 ) -> Response {
-    let reference = reference.to_string();
+    let reference = slot.reference.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     let hub2 = hub.clone();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut finish: Option<String> = None;
@@ -376,16 +385,23 @@ fn capture_finish_json(bytes: &[u8]) -> Option<String> {
 
 pub async fn forward_embeddings(
     hub: Arc<Hub>,
-    reference: &str,
+    slot: Granted,
     mut body: Value,
     session: Option<String>,
     turn: Option<String>,
 ) -> Response {
+    let reference = slot.reference.as_str();
     let wire = match wire_for(&hub, reference) {
         Ok(w) => w,
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+                .await;
+            return e.into_response();
+        }
     };
     if !apply_wire(&mut body, &wire) {
+        hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+            .await;
         return ApiError::new(
             400,
             "invalid_json",
@@ -431,7 +447,7 @@ pub async fn forward_embeddings(
 
 pub async fn forward_passthrough(
     hub: Arc<Hub>,
-    reference: &str,
+    slot: Granted,
     method: Method,
     path: &str,
     body: Bytes,
@@ -439,11 +455,18 @@ pub async fn forward_passthrough(
     session: Option<String>,
     turn: Option<String>,
 ) -> Response {
+    let reference = slot.reference.as_str();
     let wire = match wire_for(&hub, reference) {
         Ok(w) => w,
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+                .await;
+            return e.into_response();
+        }
     };
     if wire.kind != WireKind::Local {
+        hub.record_finish(session.as_deref(), turn.as_deref(), reference, Some("error"))
+            .await;
         return ApiError::new(
             400,
             "local_only",
