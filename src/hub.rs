@@ -10,7 +10,7 @@
 //! Preset process lifecycle lives in `crate::runtime`; this module owns the
 //! queue/gate side and the retention policy that ties the two together.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -334,6 +334,27 @@ impl Hub {
 
     pub async fn stop_preset(&self, alias: &str) -> Result<Phase> {
         self.rt.stop(alias).await
+    }
+
+    pub async fn preempt_others(&self, keep: &HashSet<String>) -> Vec<String> {
+        let targets: Vec<String> = self
+            .rt
+            .phases()
+            .await
+            .into_iter()
+            .filter(|(alias, phase)| {
+                !matches!(phase, Phase::Stopped | Phase::Crashed) && !keep.contains(alias)
+            })
+            .map(|(alias, _)| alias)
+            .collect();
+        let mut failed = Vec::new();
+        for alias in targets {
+            match self.rt.stop(&alias).await {
+                Ok(Phase::Stopped) => {}
+                _ => failed.push(alias),
+            }
+        }
+        failed
     }
 
     // ------------------------------------------------------------------

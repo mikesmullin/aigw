@@ -360,6 +360,26 @@ async fn resolve_prefs(
     (prefs, None)
 }
 
+async fn preempt_for_prefs(hub: &Arc<Hub>, prefs: &[String]) -> Option<Response> {
+    let keep: std::collections::HashSet<String> = prefs
+        .iter()
+        .filter_map(|r| r.strip_prefix("local:").map(str::to_string))
+        .collect();
+    let failed = hub.preempt_others(&keep).await;
+    if failed.is_empty() {
+        None
+    } else {
+        Some(
+            ApiError::new(
+                503,
+                "preempt_failed",
+                format!("could not stop presets: {}", failed.join(", ")),
+            )
+            .into_response(),
+        )
+    }
+}
+
 async fn chat(
     State(hub): State<Arc<Hub>>,
     peer: PeerAddr,
@@ -391,6 +411,9 @@ async fn chat(
         resolve_prefs(&hub, &headers, body_json.get("model").and_then(Value::as_str)).await;
     if let Some(e) = err {
         return e.into_response();
+    }
+    if let Some(resp) = preempt_for_prefs(&hub, &prefs).await {
+        return resp;
     }
     // tagging contract (Q4): session from the header, falling back to the
     // OpenAI `user` field.
@@ -442,6 +465,9 @@ async fn embeddings(
     let session = header_str(&headers, "x-aigw-session");
     let turn = header_str(&headers, "x-aigw-turn");
     let tagged = session.is_some();
+    if let Some(resp) = preempt_for_prefs(&hub, &prefs).await {
+        return resp;
+    }
     let grant = hub
         .wait_for_grant(NewWaiter {
             prefs,
@@ -513,6 +539,9 @@ async fn systemone(
     };
     let session = header_str(&headers, "x-aigw-session");
     let turn = header_str(&headers, "x-aigw-turn");
+    if let Some(resp) = preempt_for_prefs(&hub, &vec![reference.clone()]).await {
+        return resp;
+    }
     let grant = hub
         .wait_for_grant(NewWaiter {
             prefs: vec![reference.clone()],
@@ -579,6 +608,9 @@ async fn local_proxy(
     let reference = format!("local:{alias}");
     let session = header_str(&headers, "x-aigw-session");
     let turn = header_str(&headers, "x-aigw-turn");
+    if let Some(resp) = preempt_for_prefs(&hub, &[reference.clone()]).await {
+        return resp;
+    }
     let grant = hub
         .wait_for_grant(NewWaiter {
             prefs: vec![reference.clone()],
@@ -613,6 +645,16 @@ async fn admin_start(
         .get("block_secs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let keep: std::collections::HashSet<String> = [name.clone()].into_iter().collect();
+    let failed = hub.preempt_others(&keep).await;
+    if !failed.is_empty() {
+        return ApiError::new(
+            503,
+            "preempt_failed",
+            format!("could not stop presets: {}", failed.join(", ")),
+        )
+        .into_response();
+    }
     match hub.start_preset(&name, block).await {
         Ok(HubStart::Running) => Json(json!({"status": "running", "preset": name})).into_response(),
         Ok(HubStart::Starting) => (
