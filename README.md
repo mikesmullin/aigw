@@ -28,6 +28,12 @@ derived aliases). Local preset ports come from their own args; presets sharing
 a port are mutually exclusive by OS; `exclusive: true` marks a preset mutually
 exclusive with *all* others (VRAM-hungry LLMs).
 
+Remote models have independent concurrency limits and do not wait for local
+activity. Local requests use their preset's concurrency limit; a request for a
+conflicting preset waits for the active local work to finish before the gated
+swap. Existing `queue.untagged_priority` settings are ignored: session tags
+do not restrict dispatch across or within these resources.
+
 ## Run
 
 ```sh

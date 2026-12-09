@@ -141,10 +141,6 @@ pub struct RawLocalPreset {
 pub struct RawQueue {
     #[serde(default)]
     pub quiet_timeout_secs: Option<u64>,
-    /// `low` (decided Q4: untagged waits through tracked activity) or
-    /// `same-resource` (policy toggle).
-    #[serde(default)]
-    pub untagged_priority: Option<String>,
     /// Chat-side release grace, published for consumers (the plan keeps it here
     /// as the single documented knob; aigw itself does not act on it).
     #[serde(default)]
@@ -220,7 +216,6 @@ pub struct LocalPreset {
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
     pub quiet_timeout_secs: u64,
-    pub untagged_priority: String,
     pub keep_warm_secs: u64,
     pub max_wait_secs: u64,
     pub gate_timeout_secs: u64,
@@ -409,10 +404,6 @@ impl Config {
 
         let queue = QueueConfig {
             quiet_timeout_secs: raw.queue.quiet_timeout_secs.unwrap_or(60),
-            untagged_priority: raw
-                .queue
-                .untagged_priority
-                .unwrap_or_else(|| "low".to_string()),
             keep_warm_secs: raw.queue.keep_warm_secs.unwrap_or(60),
             max_wait_secs: raw.queue.max_wait_secs.unwrap_or(900),
             gate_timeout_secs: raw.queue.gate_timeout_secs.unwrap_or(600),

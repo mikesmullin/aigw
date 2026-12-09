@@ -332,7 +332,6 @@ pub fn run(opts: &SeedOpts) -> Result<()> {
     }
     y.push_str("queue:\n");
     y.push_str("  quiet_timeout_secs: 60\n");
-    y.push_str("  untagged_priority: low   # low | same-resource (policy toggle)\n");
     y.push_str(
         "  keep_warm_secs: 60       # chat-side release grace (published, not acted on)\n",
     );

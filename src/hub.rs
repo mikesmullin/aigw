@@ -1,16 +1,16 @@
 //! Central scheduling state: the request queue (per-model concurrency,
 //! preference resolution + fallback, implicit turn affinity, same-model
-//! batching, Q4 priority), finish_reason tracking, the retention gate, and
+//! batching), finish_reason tracking, the retention gate, and
 //! gate-timed preset swaps.
 //!
 //! PLAN references: Phase 3 (scheduling core), Q2-b (60 s quiet from last
-//! activity), Q4 (untagged = low priority), Q5 (aigw-encapsulated scheduling;
+//! activity), Q5 (aigw-encapsulated scheduling;
 //! implicit turn affinity), Phase 3.15 (gate-timed admin swaps).
 //!
 //! Preset process lifecycle lives in `crate::runtime`; this module owns the
 //! queue/gate side and the retention policy that ties the two together.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,7 +79,6 @@ pub struct NewWaiter {
     pub prefs: Vec<String>,
     pub session: Option<String>,
     pub turn: Option<String>,
-    pub tagged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +110,6 @@ struct PendingOp {
 struct Waiter {
     id: u64,
     prefs: Vec<String>,
-    tagged: bool,
     session: Option<String>,
     turn: Option<String>,
     enqueued: Instant,
@@ -316,6 +314,9 @@ impl Hub {
     async fn register_pending(&self, alias: &str, blockers: Vec<String>) -> u64 {
         let id = {
             let mut inner = self.inner.lock().await;
+            if let Some(op) = inner.pending.iter().find(|op| op.target == alias && matches!(op.status, PendingStatus::Pending | PendingStatus::Executing)) {
+                return op.id;
+            }
             inner.seq += 1;
             let id = inner.seq;
             inner.pending.push_back(PendingOp {
@@ -336,27 +337,6 @@ impl Hub {
         self.rt.stop(alias).await
     }
 
-    pub async fn preempt_others(&self, keep: &HashSet<String>) -> Vec<String> {
-        let targets: Vec<String> = self
-            .rt
-            .phases()
-            .await
-            .into_iter()
-            .filter(|(alias, phase)| {
-                !matches!(phase, Phase::Stopped | Phase::Crashed) && !keep.contains(alias)
-            })
-            .map(|(alias, _)| alias)
-            .collect();
-        let mut failed = Vec::new();
-        for alias in targets {
-            match self.rt.stop(&alias).await {
-                Ok(Phase::Stopped) => {}
-                _ => failed.push(alias),
-            }
-        }
-        failed
-    }
-
     // ------------------------------------------------------------------
     // queue
     // ------------------------------------------------------------------
@@ -374,7 +354,6 @@ impl Hub {
             inner.waiters.push_back(Waiter {
                 id,
                 prefs: w.prefs,
-                tagged: w.tagged,
                 session: w.session,
                 turn: w.turn,
                 enqueued: Instant::now(),
@@ -422,11 +401,8 @@ impl Hub {
 
     /// One grant pass. Returns true when state changed (caller persists).
     fn grant_pass(&self, inner: &mut Inner, phases: &HashMap<String, Phase>) -> bool {
-        let quiet = self.cfg.queue.quiet_timeout_secs;
-        let low_untagged = self.cfg.queue.untagged_priority == "low";
         let max_wait = Duration::from_secs(self.cfg.queue.max_wait_secs);
         let mut notified = false;
-        let any_active = inner.sessions.values().any(|s| s.active(quiet));
         let mut i = 0;
         while i < inner.waiters.len() {
             // expiry (backstop for clients that vanished without disconnect
@@ -441,15 +417,6 @@ impl Hub {
                 notified = true;
                 continue;
             }
-            // Q4 (literal): untagged requests dispatch only while no tracked
-            // session is active.
-            if low_untagged {
-                let w = &inner.waiters[i];
-                if !w.tagged && any_active {
-                    i += 1;
-                    continue;
-                }
-            }
             // Candidates: turn affinity first (sticky while servable/eventual);
             // fall back to the preference chain when the granted model is gone.
             let (prefs, turn) = {
@@ -459,9 +426,11 @@ impl Hub {
             let mut cands: Vec<String> = Vec::new();
             if let Some(turn) = &turn {
                 if let Some((aref, _)) = inner.affinity.get(turn) {
-                    match self.classify(aref, inner, phases) {
-                        Class::Servable | Class::Eventual => cands.push(aref.clone()),
-                        _ => {}
+                    if prefs.contains(aref) {
+                        match self.classify(aref, inner, phases) {
+                            Class::Servable | Class::Eventual => cands.push(aref.clone()),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -578,6 +547,9 @@ impl Hub {
             if !p.enabled {
                 return Class::Disabled;
             }
+            if inner.pending.iter().any(|op| op.status == PendingStatus::Executing && op.blockers.iter().any(|b| b == alias)) {
+                return Class::Eventual;
+            }
             return match phases.get(alias).copied() {
                 Some(Phase::Running) => {
                     if inner.in_flight.get(reference).copied().unwrap_or(0) < p.concurrency.max(1)
@@ -588,6 +560,8 @@ impl Hub {
                     }
                 }
                 Some(Phase::Starting) => Class::Eventual,
+                _ if inner.pending.iter().any(|op| op.target == alias && matches!(op.status, PendingStatus::Pending | PendingStatus::Executing))
+                    || !self.blockers_for(alias, phases).is_empty() => Class::Eventual,
                 _ => Class::Unavailable,
             };
         }
@@ -618,11 +592,21 @@ impl Hub {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             let phases = self.rt.phases().await;
-            let changed = {
+            let (changed, target) = {
                 let mut inner = self.inner.lock().await;
                 let forgot = self.forget_lost_presets(&mut inner, &phases);
-                forgot | self.grant_pass(&mut inner, &phases)
+                let changed = forgot | self.grant_pass(&mut inner, &phases);
+                let target = inner.waiters.iter().flat_map(|w| &w.prefs).filter_map(|r| r.strip_prefix("local:"))
+                    .find(|alias| self.cfg.local.get(*alias).is_some_and(|p| p.enabled)
+                        && !matches!(phases.get(*alias), Some(Phase::Running | Phase::Starting))
+                        && !self.blockers_for(alias, &phases).is_empty()
+                        && !inner.pending.iter().any(|op| matches!(op.status, PendingStatus::Pending | PendingStatus::Executing)))
+                    .map(str::to_string);
+                (changed, target)
             };
+            if let Some(target) = target {
+                let _ = self.start_preset(&target, 0).await;
+            }
             if changed {
                 self.write_state_file().await;
             }
@@ -656,7 +640,7 @@ impl Hub {
                 sess.last_activity = Instant::now();
             }
             if let Some(turn) = turn {
-                if finish == Some("stop") {
+                if matches!(finish, Some("stop") | Some("error")) {
                     inner.affinity.remove(turn);
                 }
                 if let Some(t) = inner.turns.get_mut(turn) {
@@ -829,6 +813,9 @@ impl Hub {
         {
             reasons.push(format!("{r}: active session"));
         }
+        if inner.affinity.iter().any(|(turn, (model, at))| model == &r && (inner.turns.contains_key(turn) || at.elapsed().as_secs() < quiet)) {
+            reasons.push(format!("{r}: active turn affinity"));
+        }
         if inner
             .turns
             .values()
@@ -850,6 +837,9 @@ impl Hub {
             let mut due: Vec<(u64, String, Vec<String>)> = Vec::new();
             {
                 let mut inner = hub.inner.lock().await;
+                for op in inner.pending.iter_mut().filter(|op| op.status == PendingStatus::Pending) {
+                    op.blockers = hub.blockers_for(&op.target, &phases);
+                }
                 // Pass 1: decide (immutable borrow — gate_open takes &Inner).
                 #[derive(Clone, Copy, PartialEq)]
                 enum Act {
@@ -857,6 +847,7 @@ impl Hub {
                     Exec,
                     Timeout,
                 }
+                let mut occupied = inner.pending.iter().any(|op| op.status == PendingStatus::Executing);
                 let acts: Vec<(u64, Act)> = inner
                     .pending
                     .iter()
@@ -865,11 +856,14 @@ impl Hub {
                             (op.id, Act::Skip)
                         } else if op.requested.elapsed() > gate_timeout {
                             (op.id, Act::Timeout)
+                        } else if occupied {
+                            (op.id, Act::Skip)
                         } else {
                             // The union gate: every blocker must be evictable.
                             let open = op.blockers.iter().all(|b| {
                                 hub.gate_open(b, &inner, &phases).0
                             });
+                            if open { occupied = true; }
                             (op.id, if open { Act::Exec } else { Act::Skip })
                         }
                     })
@@ -1112,7 +1106,6 @@ impl Hub {
                 "quiet_timeout_secs": quiet,
                 "keep_warm_secs": self.cfg.queue.keep_warm_secs,
                 "gate_timeout_secs": self.cfg.queue.gate_timeout_secs,
-                "untagged_priority": self.cfg.queue.untagged_priority,
                 "per_model_waiting": waiting,
             },
             "sessions": sessions,
