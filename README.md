@@ -32,7 +32,9 @@ Remote models have independent concurrency limits and do not wait for local
 activity. Local requests use their preset's concurrency limit; a request for a
 conflicting preset waits for the active local work to finish before the gated
 swap. Existing `queue.untagged_priority` settings are ignored: session tags
-do not restrict dispatch across or within these resources.
+do not restrict dispatch across or within these resources. Idle presets remain
+running until explicitly stopped or replaced by a conflicting request. The legacy
+`queue.keep_warm_secs` setting is retained for compatibility but does not stop them.
 
 ## Runtime UI
 

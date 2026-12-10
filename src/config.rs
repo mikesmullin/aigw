@@ -80,6 +80,18 @@ pub struct RawRemoteProvider {
     pub models: BTreeMap<String, RawRemoteModel>,
 }
 
+/// Optional per-model price in USD per million tokens. Absent ⇒ free (every
+/// local preset), which is what the metrics pages assume when nothing is set.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct RawPrice {
+    #[serde(default)]
+    pub input: Option<f64>,
+    #[serde(default)]
+    pub output: Option<f64>,
+    #[serde(default, alias = "cacheRead", alias = "cache_read_input")]
+    pub cache_read: Option<f64>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RawRemoteModel {
     /// Verbatim upstream model id — what gets sent to the provider API.
@@ -92,6 +104,8 @@ pub struct RawRemoteModel {
     pub concurrency: Option<usize>,
     #[serde(default)]
     pub compat: Option<serde_json::Value>,
+    #[serde(default)]
+    pub price: Option<RawPrice>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,14 +149,14 @@ pub struct RawLocalPreset {
     pub exclusive: Option<bool>,
     #[serde(default)]
     pub llm: Option<bool>,
+    #[serde(default)]
+    pub price: Option<RawPrice>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RawQueue {
     #[serde(default)]
     pub quiet_timeout_secs: Option<u64>,
-    /// Chat-side release grace, published for consumers (the plan keeps it here
-    /// as the single documented knob; aigw itself does not act on it).
     #[serde(default)]
     pub keep_warm_secs: Option<u64>,
     /// Upper bound on how long a request may wait in the aigw queue before it
@@ -166,6 +180,33 @@ pub struct RawTls {
 // normalized shapes
 // ---------------------------------------------------------------------------
 
+/// USD per million tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+}
+
+impl Price {
+    pub fn from_raw(raw: Option<RawPrice>) -> Price {
+        let raw = raw.unwrap_or_default();
+        Price {
+            input: raw.input.unwrap_or(0.0).max(0.0),
+            output: raw.output.unwrap_or(0.0).max(0.0),
+            cache_read: raw.cache_read.unwrap_or(0.0).max(0.0),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "input": self.input,
+            "output": self.output,
+            "cacheRead": self.cache_read,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteModel {
     pub provider: String,
@@ -178,6 +219,7 @@ pub struct RemoteModel {
     pub context_window: Option<u64>,
     pub enabled: bool,
     pub concurrency: usize,
+    pub price: Price,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +253,7 @@ pub struct LocalPreset {
     /// See `RawLocalPreset::exclusive`.
     pub exclusive: bool,
     pub llm: bool,
+    pub price: Price,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +375,7 @@ impl Config {
                         context_window: mv.context_window,
                         enabled: mv.enabled.unwrap_or(true),
                         concurrency: mv.concurrency.unwrap_or(provider_concurrency),
+                        price: Price::from_raw(mv.price.clone()),
                     },
                 );
             }
@@ -383,6 +427,7 @@ impl Config {
                     port,
                     exclusive: lp.exclusive.unwrap_or(false),
                     llm: lp.llm.unwrap_or(false),
+                    price: Price::from_raw(lp.price.clone()),
                 },
             );
         }

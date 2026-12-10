@@ -191,6 +191,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/runtime/api/presets/{name}/start", post(admin_start))
         .route("/runtime/api/presets/{name}/stop", post(admin_stop))
         .route("/v1/models", get(models))
+        .route("/v1/prices", get(prices))
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
@@ -257,6 +258,7 @@ async fn models(
             "context_window": p.context_window,
             "wire_id": p.id,
             "default": default_ref.as_deref() == Some(r.as_str()),
+            "price": p.price.to_json(),
         }));
     }
     for (pname, pv) in hub.cfg.remote.iter() {
@@ -273,10 +275,36 @@ async fn models(
                 "context_window": m.context_window,
                 "wire_id": m.id,
                 "default": default_ref.as_deref() == Some(r.as_str()),
+                "price": m.price.to_json(),
             }));
         }
     }
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+/// `GET /v1/prices` — every configured reference and its price, USD per
+/// million tokens. Clients that only need to book spend read this instead of
+/// the whole catalogue.
+async fn prices(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+        return e.into_response();
+    }
+    let mut out = serde_json::Map::new();
+    for (alias, p) in hub.cfg.local.iter() {
+        out.insert(format!("local:{alias}"), p.price.to_json());
+    }
+    for (pname, pv) in hub.cfg.remote.iter() {
+        for alias in pv.models.keys() {
+            if let Some(m) = pv.models.get(alias) {
+                out.insert(format!("{pname}:{alias}"), m.price.to_json());
+            }
+        }
+    }
+    Json(json!({ "unit": "usd_per_million_tokens", "prices": out })).into_response()
 }
 
 // ---------------------------------------------------------------------------

@@ -332,9 +332,6 @@ pub fn run(opts: &SeedOpts) -> Result<()> {
     }
     y.push_str("queue:\n");
     y.push_str("  quiet_timeout_secs: 60\n");
-    y.push_str(
-        "  keep_warm_secs: 60       # chat-side release grace (published, not acted on)\n",
-    );
     y.push_str("  max_wait_secs: 900       # queue backstop: fail 504 after this long waiting\n");
     y.push_str("  gate_timeout_secs: 600   # gate-timed swap gives up after this long\n");
     if !remote.is_empty() {
