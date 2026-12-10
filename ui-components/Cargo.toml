@@ -1,0 +1,7 @@
+[package]
+name = "aigw-ui-components"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustex1-kit = { path = "/workspace/rustex1/kit" }

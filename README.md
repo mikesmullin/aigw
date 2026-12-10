@@ -34,6 +34,21 @@ conflicting preset waits for the active local work to finish before the gated
 swap. Existing `queue.untagged_priority` settings are ignored: session tags
 do not restrict dispatch across or within these resources.
 
+## Runtime UI
+
+The gateway serves the runtime dashboard at `https://127.0.0.1:1234/runtime`
+when TLS is configured, or `http://127.0.0.1:1234/runtime` without TLS. The
+existing state and preset controls remain available only from loopback.
+The gateway's certificate must be trusted by the browser. Its host name must
+match the certificate; the default certificate includes `127.0.0.1`.
+
+The dashboard uses `/workspace/rustex1` for its Rust m-js kit and development
+server. Install the `wasm32-unknown-unknown` Rust target and wasm-bindgen CLI
+version 0.2.129, then run `./dev.sh` for client and server hot reload. The
+internal development server listens on a loopback port chosen automatically;
+set `AIGW_UI_DEV_PORT` to choose a fixed port. A release build serves the built UI
+and does not automatically restart the gateway when backend source changes.
+
 ## Run
 
 ```sh

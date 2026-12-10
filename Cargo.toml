@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+rustex1-devserver = { path = "/workspace/rustex1/devserver" }
 axum = "0.8"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -34,3 +35,14 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 [profile.release]
 strip = true
+[workspace]
+resolver = "2"
+members = ["ui", "ui-components"]
+
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+debug = false
+strip = "debuginfo"
+codegen-units = 16
+lto = false

@@ -12,6 +12,8 @@ mod runtime;
 mod seed;
 mod server;
 mod upstream;
+mod ui_metrics;
+mod ui_proxy;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -138,6 +140,7 @@ fn run() -> Result<()> {
         .enable_all()
         .build()
         .context("tokio runtime")?;
+    ui_proxy::start();
     tokio_rt.block_on(async move {
         let h = hub.clone();
         tokio::spawn(async move { h.scheduler_loop().await });

@@ -185,6 +185,11 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::<Arc<Hub>>::new()
         .route("/", get(root))
         .route("/health", get(root))
+        .route("/runtime/api/state", get(ui_state))
+        .route("/runtime/api/metrics", get(ui_metrics))
+        .route("/runtime/api/logs/{alias}", get(ui_log))
+        .route("/runtime/api/presets/{name}/start", post(admin_start))
+        .route("/runtime/api/presets/{name}/stop", post(admin_stop))
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
@@ -202,19 +207,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/metrics", get(metrics))
         .route("/logs", get(logs_index))
         .route("/logs/{alias}", get(log_tail))
-        .fallback(not_found)
+        .fallback(crate::ui_proxy::handle)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(CorsLayer::permissive())
         .with_state(hub)
-}
-
-async fn not_found(req: axum::http::Request<axum::body::Body>) -> Response {
-    ApiError::new(
-        404,
-        "not_found",
-        format!("Not found: {} {}", req.method(), req.uri().path()),
-    )
-    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +728,30 @@ async fn admin_turns(
     }
 }
 
+async fn ui_state(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
+    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+    Json(json!({"available": true, "state": hub.state_snapshot().await})).into_response()
+}
+
+async fn ui_metrics(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
+    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+    let (uptime, models) = hub.metrics_gauges().await;
+    let mut text = crate::metrics::host_text();
+    text.push_str(&crate::metrics::service_text(uptime, &models));
+    Json(crate::ui_metrics::snapshot(&text)).into_response()
+}
+
+async fn ui_log(State(hub): State<Arc<Hub>>, peer: PeerAddr, Path(alias): Path<String>) -> Response {
+    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+    if !hub.preset_aliases().iter().any(|a| *a == alias) {
+        return ApiError::new(404, "unknown_preset", "unknown preset").into_response();
+    }
+    match crate::runtime::tail_lines(&hub.log_path(&alias), 200) {
+        Ok(text) => Json(json!({"ok": true, "text": text})).into_response(),
+        Err(e) => Json(json!({"ok": false, "text": e.to_string()})).into_response(),
+    }
+}
+
 async fn state(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
     if let Err(e) = require_loopback(peer.0) {
         return e.into_response();
@@ -921,7 +941,7 @@ where
     let svc = ConnSvc { app, peer: peer_addr };
     let io = hyper_util::rt::TokioIo::new(io);
     let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-        .serve_connection(io, svc)
+        .serve_connection_with_upgrades(io, svc)
         .await;
 }
 

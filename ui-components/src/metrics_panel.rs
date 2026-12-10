@@ -1,0 +1,178 @@
+
+use rustex1_kit::h::{lit, m, Node};
+
+use crate::sparkline;
+
+pub const CSS: &str = r#"
+#runtime .metrics-panel {
+  display: flex; flex-direction: column; gap: 10px;
+  font-size: 12px; color: var(--gray);
+}
+#runtime .met-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#runtime .met-ico { color: var(--accent-soft); font-size: 14px; }
+#runtime .met-title {
+  flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 700; color: var(--fg);
+}
+#runtime .met-when { font: 400 11px/1.6 var(--mono); color: var(--gray-dim); }
+#runtime .met-note {
+  margin: 0; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--panel-2);
+  color: var(--gray-dim); font-size: 11.5px;
+}
+#runtime .met-charts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px;
+}
+#runtime .met-chart {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px;
+  background: color-mix(in srgb, var(--panel-2) 60%, transparent);
+  min-width: 0;
+}
+#runtime .met-chart-head {
+  display: flex; align-items: baseline; gap: 8px; min-width: 0;
+}
+#runtime .met-chart-head span {
+  flex: 1 1 auto; min-width: 0; color: var(--gray-dim); font-size: 11px;
+  text-transform: uppercase; letter-spacing: .06em;
+}
+#runtime .met-chart-head b { font: 600 12px/1.5 var(--mono); color: var(--fg); }
+#runtime .met-ring { width: 26px; height: 26px; flex: none; color: var(--accent); display: block; }
+#runtime .met-tables { display: flex; flex-direction: column; gap: 8px; }
+#runtime .met-table {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
+}
+#runtime .met-row {
+  display: grid; grid-template-columns: 1.2fr 1fr 1.4fr .8fr .8fr;
+  gap: 8px; align-items: baseline;
+  padding: 5px 10px; border-top: 1px solid var(--border);
+  font: 400 11px/1.6 var(--mono); color: var(--gray);
+}
+#runtime .met-row:first-child { border-top: 0; }
+#runtime .met-row-head {
+  color: var(--gray-dim); font-size: 10px;
+  text-transform: uppercase; letter-spacing: .07em;
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+}
+#runtime .met-row.met-disk { grid-template-columns: 1.6fr 1fr 1fr .8fr; }
+#runtime .met-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#runtime .met-name { color: var(--fg); }
+"#;
+
+fn chart(title: &str, value: &str, fraction: &str, history: &str) -> Node {
+    m("div")
+        .class("met-chart")
+        .kids(vec![
+            m("div").class("met-chart-head").kids(vec![
+                m("svg").class("met-ring").attr("viewBox", "0 0 16 16").attr("aria-hidden", "true").kids(vec![
+                    m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-opacity", ".22"), ("stroke-width", "2"), ("pathLength", "1")]),
+                    m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", &format!("({fraction}) + ' 1'")),
+                ]),
+                m("span").child(lit(title)),
+                m("b").text(value),
+            ]),
+            sparkline::view(history),
+        ])
+}
+
+pub fn parts(st: &str) -> Vec<Node> {
+    let met = format!("{st}.metrics");
+    let charts = m("div")
+        .class("met-charts")
+        .show(&format!("{met}.available"))
+        .kids(vec![
+            chart(
+                "cpu",
+                &format!("{st}.pct({met}.cpu)"),
+                &format!("({met}.cpu || 0)"),
+                &spark_points_expr(st, &met, "cpu", "1"),
+            ),
+            chart(
+                "memory",
+                &format!("{st}.gbPair({met}.mem.used, {met}.mem.total)"),
+                &format!("({met}.mem.used / ({met}.mem.total || 1))", ),
+                &spark_points_expr(st, &met, "memUsed", &format!("({met}.mem.total || 1)")),
+            ),
+            m("div")
+                .class("met-chart")
+                .for_each(&format!("(g, i) in ({met}.gpus || [])"))
+                .key("g.gpu")
+                .kids(vec![
+                    m("div").class("met-chart-head").kids(vec![
+                        m("span").text("'gpu ' + g.gpu"),
+                        m("b").text(&format!("{st}.pct(g.util)")),
+                    ]),
+                    sparkline::view(&format!(
+                        "{st}.spark((({met}.history && {met}.history.gpus[i] && {met}.history.gpus[i].util) || []), 1)"
+                    )),
+                ]),
+        ]);
+
+    let disks = m("div")
+        .class("met-table")
+        .show(&format!("{met}.available && ({met}.disks || []).length > 0"))
+        .kids(vec![
+            m("div").class("met-row met-disk met-row-head").kids(vec![
+                m("span").child(lit("mount")),
+                m("span").child(lit("used")),
+                m("span").child(lit("total")),
+                m("span").child(lit("use")),
+            ]),
+            m("div")
+                .class("met-row met-disk")
+                .for_each(&format!("d in ({met}.disks || [])"))
+                .key("d.mount")
+                .kids(vec![
+                    m("span").class("met-name").text("d.mount"),
+                    m("span").text(&format!("{st}.gib(d.used) + ' GiB'")),
+                    m("span").text(&format!("{st}.gib(d.total) + ' GiB'")),
+                    m("span").text(&format!("{st}.pct(d.used / (d.total || 1))")),
+                ]),
+        ]);
+
+    let gpus = m("div")
+        .class("met-table")
+        .show(&format!("{met}.available && ({met}.gpus || []).length > 0"))
+        .kids(vec![
+            m("div").class("met-row met-row-head").kids(vec![
+                m("span").child(lit("gpu")),
+                m("span").child(lit("util")),
+                m("span").child(lit("mem")),
+                m("span").child(lit("temp")),
+                m("span").child(lit("power")),
+            ]),
+            m("div")
+                .class("met-row")
+                .for_each(&format!("g in ({met}.gpus || [])"))
+                .key("g.gpu")
+                .kids(vec![
+                    m("span").class("met-name").text("'#' + g.gpu"),
+                    m("span").text(&format!("{st}.pct(g.util)")),
+                    m("span").text(&format!("{st}.gbPair(g.memUsed, g.memTotal)")),
+                    m("span").text("(g.temp == null ? '—' : Math.round(g.temp) + '°C')"),
+                    m("span").text("(g.power == null ? '—' : Math.round(g.power) + ' W')"),
+                ]),
+        ]);
+
+    vec![m("div").class("metrics-panel").kids(vec![
+        m("div").class("met-head").kids(vec![
+            Node::icon("gauge").class("ph ph-gauge met-ico"),
+            m("span").class("met-title").child(lit("host")),
+            m("span").class("met-when").text(&format!("'up ' + {st}.dur({met}.uptime)")),
+            m("span")
+                .class("met-when")
+                .show(&format!("{met}.available"))
+                .child(lit("live")),
+        ]),
+        m("p")
+            .class("met-note")
+            .show(&format!("!{met}.available"))
+            .text(&format!("'metrics unavailable — ' + ({met}.error || 'aigw unreachable')")),
+        charts,
+        m("div").class("met-tables").kids(vec![disks, gpus]),
+    ])]
+}
+
+fn spark_points_expr(st: &str, met: &str, key: &str, max: &str) -> String {
+    format!("{st}.spark((({met}.history && {met}.history.{key}) || []), {max})")
+}

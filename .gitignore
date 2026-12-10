@@ -8,3 +8,6 @@ certs/
 .DS_Store
 config.yaml
 /target
+
+/tools/
+/web/pkg/

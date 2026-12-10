@@ -1,0 +1,6 @@
+{
+  "name": "aigw", "host": "127.0.0.1", "port": 3023,
+  "app": { "package": "aigw-ui", "lib": "aigw_ui", "profile": "wasm", "watch": ["ui", "ui-components"] },
+  "server": { "package": "aigw", "watch": ["src"] },
+  "static": ["web"], "kitWeb": "/workspace/rustex1/kit/web"
+}
