@@ -9,6 +9,8 @@ GPU-resident models when something else needs the VRAM.
 You run one gateway on your LAN; laptops, containers, and teammates all talk
 to the same `/v1` API without each holding provider keys.
 
+![aigw runtime dashboard](docs/screenshot.png)
+
 ## What it does
 
 - **One OpenAI-compatible API** (`/v1/chat/completions`, `/v1/embeddings`,
