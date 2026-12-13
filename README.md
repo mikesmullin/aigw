@@ -179,3 +179,11 @@ re-adopted via lock files).
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## References
+
+- [chat / harness](https://github.com/mikesmullin/chat) — the conversation app; routes its model calls through aigw.
+- [factory](https://github.com/mikesmullin/factory) — the factory app; its runs' model calls go through aigw.
+- [sandbox](https://github.com/mikesmullin/sandbox) — the isolated execution backend.
+- [angela](https://github.com/mikesmullin/angela) — the conversation engine.
+- [agl](https://github.com/mikesmullin/agl) — the agent/model config layer.
