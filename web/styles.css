@@ -1,0 +1,84 @@
+:root {
+  --bg: #0f1419;
+  --panel: #1a2332;
+  --panel-2: #243044;
+  --border: #2d3a4f;
+  --text: #e7ecf3;
+  --muted: #8b9bb4;
+  --accent: #3b82f6;
+  --accent-2: #3b82f6;
+  --bg-2: #334155;
+  --ok: #22c55e;
+  --err: #ef4444;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: ui-sans-serif, system-ui, sans-serif;
+}
+
+#runtime {
+  display: flex; flex-direction: column;
+  height: 100vh; height: 100dvh; min-height: 0;
+  background: var(--bg); color: var(--text);
+  font-family: var(--sans, ui-sans-serif, system-ui, sans-serif);
+  font-size: 12px;
+}
+.rt-page-head {
+  flex: 0 0 auto;
+  display: flex; align-items: baseline; gap: 12px;
+  padding: 14px 20px 10px;
+}
+.rt-page-title { margin: 0; font-size: 12px; font-weight: 700; color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
+.rt-page-title > i { font-size: 12px; line-height: 1; }
+.rt-page-body {
+  flex: 1 1 auto; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  gap: 14px; padding: 4px 20px 24px;
+}
+.rt-page-col {
+  min-width: 0; height: 100%;
+  display: grid; gap: 14px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: "metrics metrics" "middle log";
+}
+.rt-page-col > .metrics-panel { grid-area: metrics; min-height: 0; }
+.rt-middle {
+  grid-area: middle; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.rt-logsec { grid-area: log; min-height: 0; display: flex; flex-direction: column; }
+@media (max-width: 900px) {
+  .rt-page-body { overflow-y: auto; }
+  .rt-page-col {
+    height: auto; overflow: visible;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-template-areas: "metrics" "middle" "log";
+  }
+  .rt-middle { overflow: visible; }
+}
+#runtime .rt-models-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 140px; }
+#runtime .rt-models-wrap > .rt-table.rt-models { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+#runtime .rt-table.rt-models .rt-row-head { position: sticky; top: 0; z-index: 2; background: var(--panel-2); }
+#runtime,
+#runtime * {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+#runtime *::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+#runtime *::-webkit-scrollbar-track,
+#runtime *::-webkit-scrollbar-corner {
+  background: transparent;
+}
+#runtime *::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+#runtime *::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.38);
+  background-clip: padding-box;
+}
