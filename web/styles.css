@@ -41,6 +41,7 @@
   grid-template-areas: "metrics metrics" "middle log";
 }
 .rt-page-col > .metrics-panel { grid-area: metrics; min-height: 0; }
+.rt-page-col:where([data-nolog]) { grid-template-areas: "metrics metrics" "middle middle"; }
 .rt-middle {
   grid-area: middle; min-height: 0; overflow-y: auto;
   display: flex; flex-direction: column; gap: 14px;

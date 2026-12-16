@@ -158,7 +158,9 @@ impl App for Ui {
                     kids
                 }),
                 m("main").class("rt-page-body").kids(vec![
-                    m("section").class("rt-page-col").kids({
+                    m("section").class("rt-page-col")
+                    .bind("data-nolog", "$store.runtime.logAlias ? null : '1'")
+                    .kids({
                         let mut kids = metrics_panel::parts("$store.runtime");
                         kids.push(runtime_panel::middle("$store.runtime"));
                         kids.extend(runtime_panel::bottom("$store.runtime"));
