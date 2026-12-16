@@ -39,6 +39,23 @@ pub fn fmt_gib(_this: JsValue, args: js_sys::Array) -> JsValue {
     JsValue::from_str(&format!("{:.1}", bytes / 1_073_741_824.0))
 }
 
+pub fn fmt_size_pair(_this: JsValue, args: js_sys::Array) -> JsValue {
+    let used = js::arg_num(&args, 0, 0.0);
+    let total = js::arg_num(&args, 1, 0.0);
+    let gib = total / 1_073_741_824.0;
+    let (scale, unit) = if gib >= 1024.0 {
+        (1024.0, "T")
+    } else {
+        (1.0, "G")
+    };
+    JsValue::from_str(&format!(
+        "{:.1}/{:.1}{}",
+        used / 1_073_741_824.0 / scale,
+        gib / scale,
+        unit
+    ))
+}
+
 pub fn fmt_dur(_this: JsValue, args: js_sys::Array) -> JsValue {
     let secs = js::arg_num(&args, 0, 0.0).max(0.0) as u64;
     let text = if secs >= 3600 {
@@ -69,4 +86,44 @@ pub fn fmt_gb_pair(_this: JsValue, args: js_sys::Array) -> JsValue {
     let total = js::arg_num(&args, 1, 0.0);
     let gb = |v: f64| (v / 1_073_741_824.0).round() as i64;
     JsValue::from_str(&format!("{}/{}GB", gb(used), gb(total)))
+}
+
+const TEMP_MAX_F: f64 = 194.0;
+const TEMP_WARN_F: f64 = 122.0;
+const TEMP_CRIT_F: f64 = 176.0;
+
+fn c_to_f(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+pub fn fmt_temp_pair(_this: JsValue, args: js_sys::Array) -> JsValue {
+    let c = match js::arg(&args, 0).as_f64() {
+        Some(c) => c,
+        None => return JsValue::from_str(""),
+    };
+    JsValue::from_str(&format!("{}/{}°F", c_to_f(c).round() as i64, TEMP_MAX_F as i64))
+}
+
+pub fn fmt_temp_tone(_this: JsValue, args: js_sys::Array) -> JsValue {
+    let c = match js::arg(&args, 0).as_f64() {
+        Some(c) => c,
+        None => return JsValue::from_str(""),
+    };
+    let f = c_to_f(c);
+    let tone = if f < TEMP_WARN_F {
+        "var(--ok)"
+    } else if f < TEMP_CRIT_F {
+        "var(--warn)"
+    } else {
+        "var(--err)"
+    };
+    JsValue::from_str(tone)
+}
+
+pub fn fmt_temp_frac(_this: JsValue, args: js_sys::Array) -> JsValue {
+    let c = match js::arg(&args, 0).as_f64() {
+        Some(c) => c,
+        None => return JsValue::from(0.0),
+    };
+    JsValue::from((c_to_f(c) / TEMP_MAX_F).max(0.0))
 }

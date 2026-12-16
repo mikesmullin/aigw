@@ -134,7 +134,10 @@ impl App for Ui {
             .method("togglePreset", toggle).method("loadLog", load_log)
             .method("pct", helpers::fmt_pct).method("gib", helpers::fmt_gib).method("dur", helpers::fmt_dur)
             .method("gbPair", helpers::fmt_gb_pair).method("spark", helpers::spark_points)
-            .method("phaseCount", helpers::count_phase);
+            .method("sizePair", helpers::fmt_size_pair)
+            .method("phaseCount", helpers::count_phase)
+            .method("tempPair", helpers::fmt_temp_pair).method("tempTone", helpers::fmt_temp_tone)
+            .method("tempFrac", helpers::fmt_temp_frac);
         rt.store("runtime", &d.finish());
     }
     fn register_components(&self, _: &mut Runtime) {

@@ -41,7 +41,13 @@ pub const CSS: &str = r#"
   background: color-mix(in srgb, var(--panel-2) 70%, transparent);
 }
 #runtime .rt-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#runtime .rt-table.rt-models .rt-row { grid-template-columns: .4fr .8fr 2.1fr .5fr .7fr .8fr .6fr .4fr; }
+#runtime .rt-table.rt-models { display: grid; grid-template-columns: auto auto 1fr auto auto auto auto auto; grid-template-rows: max-content; column-gap: 0; }
+#runtime .rt-table.rt-models .rt-row { display: contents; }
+#runtime .rt-table.rt-models .rt-row > * { padding: 5px 4px; border-top: 1px solid var(--border); }
+#runtime .rt-table.rt-models .rt-row > *:first-child { padding-left: 10px; }
+#runtime .rt-table.rt-models .rt-row > *:last-child { padding-right: 10px; }
+#runtime .rt-table.rt-models .rt-row-head > * { border-top: 0; background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
+#runtime .rt-table.rt-models .rt-row.is-dim > * { opacity: .55; }
 #runtime .rt-table.rt-ops .rt-row { grid-template-columns: 1.4fr .8fr 1.6fr .7fr; }
 #runtime .rt-row.is-dim { opacity: .55; }
 #runtime .rt-sessions .rt-row { grid-template-columns: 1.7fr 1.3fr .7fr .9fr; }
@@ -212,7 +218,7 @@ fn models(st: &str) -> Node {
                         m("span").text("p.phase"),
                         m("i")
                             .class("ph ph-lock rt-lock")
-                            .show(&format!("(({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open))"))
+                            .bind("style", &format!("'visibility:' + (({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'visible' : 'hidden')"))
                             .bind("title", &format!("(((({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) || {{}}).closed_because || []).join(', ') || 'retention gate closed')")),
                     ]),
                     m("span").class("rt-name").kids(vec![

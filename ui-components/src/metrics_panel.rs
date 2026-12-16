@@ -57,7 +57,7 @@ pub const CSS: &str = r#"
   border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
 }
 #runtime .met-row {
-  display: grid; grid-template-columns: 1.2fr 1fr 1.4fr .8fr .8fr;
+  display: grid; grid-template-columns: .7fr .8fr 1.1fr 1.15fr 1.2fr;
   gap: 8px; align-items: baseline;
   padding: 5px 10px; border-top: 1px solid var(--border);
   font: 400 12px/1.6 var(--sans, ui-sans-serif, system-ui, sans-serif); color: var(--gray);
@@ -68,7 +68,8 @@ pub const CSS: &str = r#"
   text-transform: uppercase; letter-spacing: .07em;
   background: color-mix(in srgb, var(--panel-2) 70%, transparent);
 }
-#runtime .met-row.met-disk { grid-template-columns: 1.6fr 1fr 1fr .8fr; }
+#runtime .met-row.met-disk { grid-template-columns: 1fr 1.5fr; }
+#runtime .met-row.met-disk > span:last-child { justify-self: end; }
 #runtime .met-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #runtime .met-table .met-row:not(.met-row-head):hover {
   background: color-mix(in srgb, var(--panel-2) 55%, transparent);
@@ -91,6 +92,23 @@ fn chart(icon: &str, title: &str, value: &str, fraction: &str, history: &str) ->
             ]),
             sparkline::view(history),
         ])
+}
+
+const POWER_MAX_W: i64 = 450;
+
+fn miniring(fraction: &str, tone: Option<&str>) -> Node {
+    let mut svg = m("svg")
+        .class("met-miniring")
+        .attr("viewBox", "0 0 16 16")
+        .attr("aria-hidden", "true")
+        .kids(vec![
+            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-opacity", ".22"), ("stroke-width", "2"), ("pathLength", "1")]),
+            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", &format!("({fraction}) + ' 1'")),
+        ]);
+    if let Some(tone) = tone {
+        svg = svg.bind("style", &format!("'color:' + {tone}"));
+    }
+    svg
 }
 
 pub fn parts(st: &str) -> Vec<Node> {
@@ -145,8 +163,6 @@ pub fn parts(st: &str) -> Vec<Node> {
             m("div").class("met-row met-disk met-row-head").kids(vec![
                 m("span").child(lit("mount")),
                 m("span").child(lit("used")),
-                m("span").child(lit("total")),
-                m("span").child(lit("use")),
             ]),
             m("div")
                 .class("met-row met-disk")
@@ -155,14 +171,9 @@ pub fn parts(st: &str) -> Vec<Node> {
                 .key("d.mount")
                 .kids(vec![
                     m("span").class("met-name").text("d.mount"),
-                    m("span").text(&format!("{st}.gib(d.used) + ' GiB'")),
-                    m("span").text(&format!("{st}.gib(d.total) + ' GiB'")),
                     m("span").class("met-use").kids(vec![
-                        m("span").text(&format!("{st}.pct(d.used / (d.total || 1))")),
-                        m("svg").class("met-miniring").attr("viewBox", "0 0 16 16").attr("aria-hidden", "true").kids(vec![
-                            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-opacity", ".22"), ("stroke-width", "2"), ("pathLength", "1")]),
-                            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", "(d.used / (d.total || 1)) + ' 1'"),
-                        ]),
+                        m("span").text(&format!("{st}.sizePair(d.used, d.total)")),
+                        miniring("(d.used / (d.total || 1))", None),
                     ]),
                 ]),
         ]);
@@ -184,10 +195,24 @@ pub fn parts(st: &str) -> Vec<Node> {
                 .key("g.gpu")
                 .kids(vec![
                     m("span").class("met-name").text("'#' + g.gpu"),
-                    m("span").text(&format!("{st}.pct(g.util)")),
-                    m("span").text(&format!("{st}.gbPair(g.memUsed, g.memTotal)")),
-                    m("span").text("(g.temp == null ? '' : Math.round(g.temp) + '°C')"),
-                    m("span").text("(g.power == null ? '' : Math.round(g.power) + ' W')"),
+                    m("span").class("met-use").kids(vec![
+                        m("span").text(&format!("{st}.pct(g.util)")),
+                        miniring("(g.util || 0)", None),
+                    ]),
+                    m("span").class("met-use").kids(vec![
+                        m("span").text(&format!("{st}.gbPair(g.memUsed, g.memTotal)")),
+                        miniring("(g.memUsed / (g.memTotal || 1))", None),
+                    ]),
+                    m("span").class("met-use").kids(vec![
+                        m("span")
+                            .bind("style", &format!("'color:' + {st}.tempTone(g.temp)"))
+                            .text(&format!("{st}.tempPair(g.temp)")),
+                        miniring(&format!("{st}.tempFrac(g.temp)"), Some(&format!("{st}.tempTone(g.temp)"))),
+                    ]),
+                    m("span").class("met-use").kids(vec![
+                        m("span").text(&format!("(g.power == null ? '' : Math.round(g.power) + '/{POWER_MAX_W} W')")),
+                        miniring(&format!("((g.power || 0) / {POWER_MAX_W})"), None),
+                    ]),
                 ]),
         ]);
 
