@@ -6,7 +6,7 @@ use crate::server::PeerAddr;
 
 pub async fn handle(mut req: Request<Body>) -> Response<Body> {
     let path = req.uri().path();
-    if req.method() != axum::http::Method::GET || !(matches!(path, "/runtime" | "/app.mjs" | "/hot.mjs" | "/kit.css" | "/styles.css" | "/api/config" | "/__m_hmr") || path.starts_with("/pkg/") || path.starts_with("/vendor/")) {
+    if req.method() != axum::http::Method::GET || !(matches!(path, "/runtime" | "/app.mjs" | "/hot.mjs" | "/kit.css" | "/styles.css" | "/favicon.png" | "/api/config" | "/__m_hmr") || path.starts_with("/pkg/") || path.starts_with("/vendor/")) {
         return crate::err::ApiError::new(404, "not_found", format!("Not found: {} {}", req.method(), path)).into_response();
     }
     let peer = req.extensions().get::<PeerAddr>().copied();

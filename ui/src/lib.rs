@@ -147,7 +147,7 @@ impl App for Ui {
     }
     fn register_routes(&self, rt: &mut Runtime) {
         mjs::router_set_mode("path");
-        rt.route("/runtime", "Runtime", |_| {
+        rt.route("/runtime", "aigw", |_| {
             let mut d = Def::new().named("route /runtime");
             d.tree(m("div").attr("id", "runtime").kids(vec![
                 m("header").class("rt-page-head").kids({
