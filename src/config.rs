@@ -156,6 +156,8 @@ pub struct RawLocalPreset {
     #[serde(default)]
     pub vlm: Option<bool>,
     #[serde(default)]
+    pub image: Option<bool>,
+    #[serde(default)]
     pub price: Option<RawPrice>,
 }
 
@@ -261,6 +263,7 @@ pub struct LocalPreset {
     pub llm: bool,
     pub jev: bool,
     pub vlm: bool,
+    pub image: Option<bool>,
     pub price: Price,
 }
 
@@ -437,6 +440,7 @@ impl Config {
                     llm: lp.llm.unwrap_or(false),
                     jev: lp.jev.unwrap_or(false),
                     vlm: lp.vlm.unwrap_or(false),
+                    image: lp.image,
                     price: Price::from_raw(lp.price.clone()),
                 },
             );

@@ -38,6 +38,7 @@ pub struct Wire {
     pub wire_id: String,
     pub api_key: Option<String>,
     pub compat: Option<Value>,
+    pub strip_images: bool,
 }
 
 impl Wire {
@@ -72,6 +73,7 @@ pub fn wire_for(hub: &Hub, reference: &str) -> Result<Wire, ApiError> {
             wire_id: p.id.clone(),
             api_key: None,
             compat: None,
+            strip_images: p.image == Some(false),
         }),
         Ok(ResolvedRef::Remote(m)) => {
             let compat = hub
@@ -85,6 +87,7 @@ pub fn wire_for(hub: &Hub, reference: &str) -> Result<Wire, ApiError> {
                 wire_id: m.id.clone(),
                 api_key: m.api_key.clone(),
                 compat,
+                strip_images: false,
             })
         }
     }
@@ -119,7 +122,41 @@ fn apply_wire(body: &mut Value, wire: &Wire) -> bool {
             obj.insert(k.clone(), v.clone());
         }
     }
+    if wire.strip_images {
+        strip_image_parts(body);
+    }
     true
+}
+
+fn strip_image_parts(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in messages.iter_mut() {
+        let Some(content) = msg.get_mut("content") else {
+            continue;
+        };
+        let Value::Array(parts) = content else {
+            continue;
+        };
+        parts.retain(|part| !is_image_part(part));
+        if parts.is_empty() {
+            *content = Value::String(String::new());
+        }
+    }
+}
+
+fn is_image_part(part: &Value) -> bool {
+    let Some(obj) = part.as_object() else {
+        return false;
+    };
+    if obj.contains_key("image_url") || obj.contains_key("input_image") {
+        return true;
+    }
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("image_url" | "input_image" | "image")
+    )
 }
 
 fn send_request(
@@ -488,6 +525,17 @@ pub async fn forward_passthrough(
         )
         .into_response();
     }
+    let body = if wire.strip_images {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(mut v) => {
+                strip_image_parts(&mut v);
+                Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()))
+            }
+            Err(_) => body,
+        }
+    } else {
+        body
+    };
     let url = wire.url(path);
     let client = hub.http();
     let mut req = client.request(method, &url).body(body.to_vec());

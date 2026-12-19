@@ -990,6 +990,7 @@ impl Hub {
                     "llm": self.cfg.local.get(&p.alias).map(|c| c.llm).unwrap_or(false),
                     "jev": self.cfg.local.get(&p.alias).map(|c| c.jev).unwrap_or(false),
                     "vlm": self.cfg.local.get(&p.alias).map(|c| c.vlm).unwrap_or(false),
+                    "image": self.cfg.local.get(&p.alias).and_then(|c| c.image),
                     "in_flight": inner.in_flight.get(&r).copied().unwrap_or(0),
                     "uptime_secs": p.uptime_secs, "last_error": p.last_error,
                     "restarts": p.restarts, "log": p.log,

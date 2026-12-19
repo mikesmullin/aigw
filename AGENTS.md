@@ -76,7 +76,9 @@ remote:
   for a custom backend. `args` accepts flags and pairs. Set `--port` to a
   different port from the gateway. Adjust `context_window`, `health_path`
   and `health_timeout_secs` for the server. The dashboard labels embedding
-  and vision models with `jev` and `vlm`.
+  and vision models with `jev` and `vlm`. Set `image: false` on a preset
+  that explicitly lacks image support: image content parts in chat requests
+  routed to it are dropped before forwarding instead of erroring upstream.
 - Remote models inherit the provider's `concurrency` limit and `compat`
   settings unless overridden per model. The gateway sends the provider's
   model `id` and injects the provider key when forwarding the request.

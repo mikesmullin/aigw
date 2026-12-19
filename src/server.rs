@@ -256,6 +256,7 @@ async fn models(
             "enabled": p.enabled,
             "concurrency": p.concurrency,
             "context_window": p.context_window,
+            "image": p.image,
             "wire_id": p.id,
             "default": default_ref.as_deref() == Some(r.as_str()),
             "price": p.price.to_json(),
