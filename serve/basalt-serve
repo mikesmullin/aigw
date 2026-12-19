@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Adapter so the launcher can launch basalt (cf. qwengine-serve).
+#
+# The launcher builds non-llama backends as:
+#   <server_bin> <artifact> --model-id <alias> [args...]
+# basalt serve instead wants:
+#   basalt serve --model <file> --alias <alias> [args...]
+# so this maps the positional artifact to --model and --model-id to
+# --alias, forwarding the remaining args unchanged. exec keeps the
+# process named `basalt` for pgrep/kill (server_process: basalt).
+set -euo pipefail
+SERVER=/workspace/models/runtimes/basalt/bin/basalt
+ARTIFACT="$1"; shift
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model-id) ARGS+=(--alias "$2"); shift 2 ;;
+    --model-id=*) ARGS+=(--alias "${1#--model-id=}"); shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+exec "$SERVER" serve --model "$ARTIFACT" "${ARGS[@]}"
