@@ -77,30 +77,17 @@ pub const CSS: &str = r#"
   #runtime .rt-shimmer::after { animation: none; }
 }
 #runtime .rt-tag {
-  display: inline-block; padding: 0 5px; border-radius: 5px;
-  background: var(--panel-2); border: 1px solid var(--border);
-  color: var(--gray-dim); font-size: 12px; letter-spacing: .04em;
+  flex: 0 0 auto; display: inline-block;
+  padding: 1px 5px; border-radius: 5px;
+  border: 1px solid color-mix(in srgb, currentColor 50%, transparent);
+  background: transparent; color: #7c7ef8;
+  font: 400 9px/1.5 var(--mono, ui-monospace, monospace);
+  letter-spacing: .05em; text-transform: uppercase;
 }
-#runtime .rt-tag.t-solo {
-  color: var(--pastel-amber, #f5d8a6);
-  border-color: color-mix(in srgb, currentColor 40%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, currentColor 20%, transparent), color-mix(in srgb, currentColor 6%, transparent));
-}
-#runtime .rt-tag.t-llm {
-  color: var(--pastel-green, #22c55e);
-  border-color: color-mix(in srgb, currentColor 40%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, currentColor 20%, transparent), color-mix(in srgb, currentColor 6%, transparent));
-}
-#runtime .rt-tag.t-jev {
-  color: var(--accent-soft, #7aa2f7);
-  border-color: color-mix(in srgb, currentColor 40%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, currentColor 20%, transparent), color-mix(in srgb, currentColor 6%, transparent));
-}
-#runtime .rt-tag.t-vlm {
-  color: var(--pastel-violet, #a78bfa);
-  border-color: color-mix(in srgb, currentColor 40%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, currentColor 20%, transparent), color-mix(in srgb, currentColor 6%, transparent));
-}
+#runtime .rt-tag.t-solo { color: #f0b072; }
+#runtime .rt-tag.t-llm { color: #7c7ef8; }
+#runtime .rt-tag.t-jev { color: #22c55e; }
+#runtime .rt-tag.t-vlm { color: #f0b072; }
 #runtime .rt-log-btn {
   border: 1px solid transparent; border-radius: 6px;
   background: transparent; color: var(--accent-soft);
@@ -227,10 +214,10 @@ fn models(st: &str) -> Node {
                             .bind("class", &format!("(({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'rt-shimmer' : '')"))
                             .bind("data-text", "'local:' + p.alias")
                             .text("'local:' + p.alias"),
-                        m("span").class("rt-tag t-solo").show("p.exclusive").child(lit("solo")),
-                        m("span").class("rt-tag t-llm").show("p.llm").child(lit("llm")),
-                        m("span").class("rt-tag t-jev").show("p.jev").child(lit("jev")),
-                        m("span").class("rt-tag t-vlm").show("p.vlm").child(lit("vlm")),
+                        m("span").class("rt-tag t-solo").show("p.exclusive").child(lit("SOLO")),
+                        m("span").class("rt-tag t-llm").attr("title", "Large language model").show("p.llm").child(lit("LLM")),
+                        m("span").class("rt-tag t-jev").attr("title", "(Jev-like) System One decision model").show("p.jev").child(lit("JEV")),
+                        m("span").class("rt-tag t-vlm").attr("title", "Vision-Language model").show("p.vlm").child(lit("VLM")),
                     ]),
                     m("button")
                         .class("rt-log-btn")
