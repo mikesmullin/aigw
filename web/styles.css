@@ -58,8 +58,7 @@
   .rt-middle { overflow: visible; }
 }
 #runtime .rt-models-wrap { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 140px; }
-#runtime .rt-models-wrap > .rt-table.rt-models { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-#runtime .rt-table.rt-models .rt-row-head { position: sticky; top: 0; z-index: 2; background: var(--panel-2); }
+#runtime .rt-models-wrap > .rt-table-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: 9px; }
 #runtime,
 #runtime * {
   scrollbar-width: thin;

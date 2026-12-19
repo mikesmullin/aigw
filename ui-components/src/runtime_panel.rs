@@ -41,13 +41,13 @@ pub const CSS: &str = r#"
   background: color-mix(in srgb, var(--panel-2) 70%, transparent);
 }
 #runtime .rt-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#runtime .rt-table.rt-models { display: grid; grid-template-columns: auto auto 1fr auto auto auto auto auto; grid-template-rows: max-content; column-gap: 0; }
-#runtime .rt-table.rt-models .rt-row { display: contents; }
-#runtime .rt-table.rt-models .rt-row > * { padding: 5px 4px; border-top: 1px solid var(--border); }
-#runtime .rt-table.rt-models .rt-row > *:first-child { padding-left: 10px; }
-#runtime .rt-table.rt-models .rt-row > *:last-child { padding-right: 10px; }
-#runtime .rt-table.rt-models .rt-row-head > * { border-top: 0; background: color-mix(in srgb, var(--panel-2) 70%, transparent); }
-#runtime .rt-table.rt-models .rt-row.is-dim > * { opacity: .55; }
+#runtime .rt-models { width: 100%; border-collapse: separate; border-spacing: 0; }
+#runtime .rt-models th, #runtime .rt-models td { padding: 5px 4px; border-top: 1px solid var(--border); text-align: left; vertical-align: middle; font: 400 12px/1.6 var(--sans, ui-sans-serif, system-ui, sans-serif); color: var(--gray); white-space: nowrap; }
+#runtime .rt-models th:first-child, #runtime .rt-models td:first-child { padding-left: 10px; text-align: center; }
+#runtime .rt-models th:last-child, #runtime .rt-models td:last-child { padding-right: 10px; }
+#runtime .rt-models thead th { border-top: 0; background: var(--panel-2); color: var(--gray-dim); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; position: sticky; top: 0; z-index: 2; }
+#runtime .rt-models tbody tr.is-dim { opacity: .55; }
+#runtime .rt-models tbody tr:hover { background: color-mix(in srgb, var(--panel-2) 55%, transparent); }
 #runtime .rt-table.rt-ops .rt-row { grid-template-columns: 1.4fr .8fr 1.6fr .7fr; }
 #runtime .rt-row.is-dim { opacity: .55; }
 #runtime .rt-sessions .rt-row { grid-template-columns: 1.7fr 1.3fr .7fr .9fr; }
@@ -94,7 +94,6 @@ pub const CSS: &str = r#"
   font: inherit; font-size: 12px; cursor: pointer; padding: 1px 5px; text-align: left;
   display: inline-flex; align-items: center; gap: 4px;
 }
-#runtime .rt-table.rt-models .rt-row-head > :first-child { text-align: center; }
 #runtime .rt-log-btn:hover { color: var(--fg); border-color: var(--border); background: var(--panel-2); }
 #runtime .rt-icon-btn {
   border: 1px solid transparent; background: transparent; color: var(--pastel-green, #22c55e);
@@ -157,8 +156,8 @@ fn unavailable(st: &str) -> Node {
 
 fn models(st: &str) -> Node {
     let rt = format!("{st}.runtime");
-    let row = |kids: Vec<Node>| m("div").class("rt-row").kids(kids);
-    let th = |label: &str, tip: &str| m("span").attr("title", tip).child(lit(label));
+    let th = |label: &str, tip: &str| m("th").attr("title", tip).child(lit(label));
+    let td = |kids: Vec<Node>| m("td").kids(kids);
     let running = "(p.phase === 'running' || p.phase === 'starting')";
     m("div").class("rt-section rt-models-wrap").kids(vec![
         m("div")
@@ -172,88 +171,101 @@ fn models(st: &str) -> Node {
             .class("rt-terr")
             .show(&format!("{st}.rtError"))
             .text(&format!("{st}.rtError")),
-        m("div").class("rt-table rt-models").kids(vec![
-            row(vec![
-                th("action", "start or stop this preset"),
-                th("phase", "preset lifecycle: running · starting · stopping · stopped · crashed (blank for remote models) — a lock means the retention gate is holding this preset, hover it for why"),
-                th("ref", "model reference — local:<preset> or <provider>:<model>"),
-                th("log", "tail this preset's log"),
-                th("up", "preset process uptime"),
-                th("flight", "in-flight completions / concurrency limit"),
-                th("queue", "requests queued waiting for this model"),
-                th("rst", "supervisor restarts — nonzero hints at crashes"),
-            ])
-            .class("rt-row rt-row-head"),
-            // local presets: live phase, uptime, restarts, log + start/stop
-            m("div")
-                .bind("class", "'rt-row' + (p.enabled === false ? ' is-dim' : '')")
-                .bind("title", "(p.enabled === false ? 'disabled in config' : '')")
-                .for_each(&format!("p in ({rt}.state.presets || [])"))
-                .key("p.alias")
-                .kids(vec![
-                    m("button")
-                        .attr("type", "button")
-                        .bind("class", &format!("({running} ? 'rt-icon-btn is-stop' : 'rt-icon-btn')"))
-                        .bind("title", &format!("({running} ? 'stop ' + p.alias : 'start ' + p.alias)"))
-                        .bind("disabled", &format!("{st}.rtBusy"))
-                        .on("click", &format!("{st}.togglePreset(p.alias)"))
-                        .child(m("i").bind(
-                            "class",
-                            &format!("'ph ph-fill ph-' + ({running} ? 'stop' : 'play')"),
-                        )),
-                    m("span").class("rt-phase").kids(vec![
-                        m("span").text("p.phase"),
-                        m("i")
-                            .class("ph ph-lock rt-lock")
-                            .bind("style", &format!("'visibility:' + (({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'visible' : 'hidden')"))
-                            .bind("title", &format!("(((({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) || {{}}).closed_because || []).join(', ') || 'retention gate closed')")),
+        m("div").class("rt-table-scroll").kids(vec![
+            m("table").class("rt-models").kids(vec![
+                m("thead").kids(vec![
+                    m("tr").kids(vec![
+                        th("action", "start or stop this preset"),
+                        th("phase", "preset lifecycle: running · starting · stopping · stopped · crashed (blank for remote models) — a lock means the retention gate is holding this preset, hover it for why"),
+                        th("ref", "model reference — local:<preset> or <provider>:<model>"),
+                        th("log", "tail this preset's log"),
+                        th("up", "preset process uptime"),
+                        th("flight", "in-flight completions / concurrency limit"),
+                        th("queue", "requests queued waiting for this model"),
+                        th("rst", "supervisor restarts — nonzero hints at crashes"),
                     ]),
-                    m("span").class("rt-name").kids(vec![
-                        m("span")
-                            .bind("title", "'local:' + p.alias")
-                            .bind("class", &format!("(({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'rt-shimmer' : '')"))
-                            .bind("data-text", "'local:' + p.alias")
-                            .text("'local:' + p.alias"),
-                        m("span").class("rt-tag t-solo").show("p.exclusive").child(lit("SOLO")),
-                        m("span").class("rt-tag t-llm").attr("title", "Large language model").show("p.llm").child(lit("LLM")),
-                        m("span").class("rt-tag t-jev").attr("title", "(Jev-like) System One decision model").show("p.jev").child(lit("JEV")),
-                        m("span").class("rt-tag t-vlm").attr("title", "Vision-Language model").show("p.vlm").child(lit("VLM")),
-                    ]),
-                    m("button")
-                        .class("rt-log-btn")
-                        .attr("type", "button")
-                        .attr("title", "tail this preset's log")
-                        .on("click", &format!("{st}.loadLog(p.alias)"))
+                ]),
+                m("tbody").kids(vec![
+                    // local presets: live phase, uptime, restarts, log + start/stop
+                    m("tr")
+                        .bind("class", "p.enabled === false ? 'is-dim' : ''")
+                        .bind("title", "(p.enabled === false ? 'disabled in config' : '')")
+                        .for_each(&format!("p in ({rt}.state.presets || [])"))
+                        .key("p.alias")
                         .kids(vec![
-                            Node::icon("terminal-window"),
-                            m("span").child(lit("tail")),
+                            td(vec![
+                                m("button")
+                                    .attr("type", "button")
+                                    .bind("class", &format!("({running} ? 'rt-icon-btn is-stop' : 'rt-icon-btn')"))
+                                    .bind("title", &format!("({running} ? 'stop ' + p.alias : 'start ' + p.alias)"))
+                                    .bind("disabled", &format!("{st}.rtBusy"))
+                                    .on("click", &format!("{st}.togglePreset(p.alias)"))
+                                    .child(m("i").bind(
+                                        "class",
+                                        &format!("'ph ph-fill ph-' + ({running} ? 'stop' : 'play')"),
+                                    )),
+                            ]),
+                            td(vec![
+                                m("span").class("rt-phase").kids(vec![
+                                    m("span").text("p.phase"),
+                                    m("i")
+                                        .class("ph ph-lock rt-lock")
+                                        .bind("style", &format!("'visibility:' + (({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'visible' : 'hidden')"))
+                                        .bind("title", &format!("(((({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) || {{}}).closed_because || []).join(', ') || 'retention gate closed')")),
+                                ]),
+                            ]),
+                            td(vec![
+                                m("span").class("rt-name").kids(vec![
+                                    m("span")
+                                        .bind("title", "'local:' + p.alias")
+                                        .bind("class", &format!("(({rt}.state.gates || []).find(g => g.preset === p.alias && !g.open) ? 'rt-shimmer' : '')"))
+                                        .bind("data-text", "'local:' + p.alias")
+                                        .text("'local:' + p.alias"),
+                                    m("span").class("rt-tag t-solo").show("p.exclusive").child(lit("SOLO")),
+                                    m("span").class("rt-tag t-llm").attr("title", "Large language model").show("p.llm").child(lit("LLM")),
+                                    m("span").class("rt-tag t-jev").attr("title", "(Jev-like) System One decision model").show("p.jev").child(lit("JEV")),
+                                    m("span").class("rt-tag t-vlm").attr("title", "Vision-Language model").show("p.vlm").child(lit("VLM")),
+                                ]),
+                            ]),
+                            td(vec![
+                                m("button")
+                                    .class("rt-log-btn")
+                                    .attr("type", "button")
+                                    .attr("title", "tail this preset's log")
+                                    .on("click", &format!("{st}.loadLog(p.alias)"))
+                                    .kids(vec![
+                                        Node::icon("terminal-window"),
+                                        m("span").child(lit("tail")),
+                                    ]),
+                            ]),
+                            td(vec![m("span").text(&format!(
+                                "p.uptime_secs == null ? '' : {st}.dur(p.uptime_secs)"
+                            ))]),
+                            td(vec![m("span").text("p.in_flight + ' / ' + p.concurrency")]),
+                            td(vec![m("span").text(&format!(
+                                "(({rt}.state.models || {{}})[('local:' + p.alias)] || {{}}).waiting || 0"
+                            ))]),
+                            td(vec![m("span").text("p.restarts")]),
                         ]),
-                    m("span").text(&format!(
-                        "p.uptime_secs == null ? '' : {st}.dur(p.uptime_secs)"
-                    )),
-                    m("span").text("p.in_flight + ' / ' + p.concurrency"),
-                    m("span").text(&format!(
-                        "(({rt}.state.models || {{}})[('local:' + p.alias)] || {{}}).waiting || 0"
-                    )),
-                    m("span").text("p.restarts"),
+                    // remote provider models: no lifecycle on this host
+                    m("tr")
+                        .bind("class", "m.enabled === false ? 'is-dim' : ''")
+                        .bind("title", "(m.enabled === false ? 'disabled in config' : '')")
+                        .for_each(&format!("(m, ref) in ({rt}.state.models || {{}})"))
+                        .show("!ref.startsWith('local:')")
+                        .key("ref")
+                        .kids(vec![
+                            td(vec![m("span")]),
+                            td(vec![m("span")]),
+                            td(vec![m("span").class("rt-name").bind("title", "ref").text("ref")]),
+                            td(vec![m("span")]),
+                            td(vec![m("span")]),
+                            td(vec![m("span").text("(m.in_flight || 0) + ' / ' + (m.limit || 0)")]),
+                            td(vec![m("span").text("m.waiting || 0")]),
+                            td(vec![m("span")]),
+                        ]),
                 ]),
-            // remote provider models: no lifecycle on this host
-            m("div")
-                .bind("class", "'rt-row' + (m.enabled === false ? ' is-dim' : '')")
-                .bind("title", "(m.enabled === false ? 'disabled in config' : '')")
-                .for_each(&format!("(m, ref) in ({rt}.state.models || {{}})"))
-                .show("!ref.startsWith('local:')")
-                .key("ref")
-                .kids(vec![
-                    m("span"),
-                    m("span"),
-                    m("span").class("rt-name").bind("title", "ref").text("ref"),
-                    m("span"),
-                    m("span"),
-                    m("span").text("(m.in_flight || 0) + ' / ' + (m.limit || 0)"),
-                    m("span").text("m.waiting || 0"),
-                    m("span"),
-                ]),
+            ]),
         ]),
     ])
 }
