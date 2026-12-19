@@ -90,17 +90,6 @@ remote:
   settings unless overridden per model. The gateway sends the provider's
   model `id` and injects the provider key when forwarding the request.
 
-### Import existing configurations
-
-`aigw seed` imports presets from `~/.config/inference/config.yaml` and
-providers from `~/.config/agl/config.yaml`. Review the proposed aliases,
-default model and port conflicts before writing the file.
-
-```sh
-./target/release/aigw seed --dry-run
-./target/release/aigw seed --out ~/.config/aigw/config.yaml
-```
-
 ## Routing and scheduling
 
 For `model: "default"`, the gateway picks the first running, enabled local
