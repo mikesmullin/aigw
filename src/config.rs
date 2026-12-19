@@ -16,6 +16,7 @@
 //!   `context_window` (local/inference); both are accepted, neither is normalized.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -30,6 +31,8 @@ pub const DEFAULT_CONFIG_PATH: &str = "~/.config/aigw/config.yaml";
 #[derive(Debug, Deserialize)]
 pub struct RawConfig {
     pub listen: String,
+    #[serde(default)]
+    pub ui_listen: Option<String>,
     #[serde(default)]
     pub auth: RawAuth,
     #[serde(default)]
@@ -285,6 +288,7 @@ pub struct TlsConfig {
 pub struct Config {
     pub path: PathBuf,
     pub listen: String,
+    pub ui_listen: Option<String>,
     pub auth: AuthConfig,
     pub default_model: Option<String>,
     pub remote: BTreeMap<String, RemoteProvider>,
@@ -339,6 +343,27 @@ impl Config {
 
         let listen = raw.listen.trim().to_string();
         let listen_port = parse_listen_port(&listen)?;
+        let ui_listen = match raw.ui_listen.as_deref() {
+            None => Some("127.0.0.1:3019".to_string()),
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(s.trim().to_string()),
+        };
+        let ui_port = match &ui_listen {
+            Some(addr) => {
+                let port = parse_listen_port(addr)?;
+                if port == listen_port {
+                    bail!("ui_listen `{addr}` uses the same port as listen `{listen}` — the control panel needs its own port");
+                }
+                let host = addr.rsplit_once(':').map(|(h, _)| h.trim()).unwrap_or("");
+                let loopback = host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+                if !loopback {
+                    bail!("ui_listen `{addr}` must be loopback-only (e.g. 127.0.0.1:3019)");
+                }
+                Some(port)
+            }
+            None => None,
+        };
 
         let auth = AuthConfig {
             lan_key_env: raw
@@ -415,6 +440,12 @@ impl Config {
                     "preset `{alias}` listens on port {port} — collides with aigw's own bind ({listen}); starting it will fail with EADDRINUSE until the port is changed"
                 ));
             }
+            if Some(port) == ui_port {
+                warnings.push(format!(
+                    "preset `{alias}` listens on port {port} — collides with the control panel bind ({}); starting it will fail with EADDRINUSE until the port is changed",
+                    ui_listen.as_deref().unwrap_or("")
+                ));
+            }
             local.insert(
                 alias.clone(),
                 LocalPreset {
@@ -477,6 +508,7 @@ impl Config {
         Ok(Config {
             path,
             listen,
+            ui_listen,
             auth,
             default_model: raw.default_model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             remote,

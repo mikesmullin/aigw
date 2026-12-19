@@ -185,11 +185,6 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::<Arc<Hub>>::new()
         .route("/", get(root))
         .route("/health", get(root))
-        .route("/runtime/api/state", get(ui_state))
-        .route("/runtime/api/metrics", get(ui_metrics))
-        .route("/runtime/api/logs/{alias}", get(ui_log))
-        .route("/runtime/api/presets/{name}/start", post(admin_start))
-        .route("/runtime/api/presets/{name}/stop", post(admin_stop))
         .route("/v1/models", get(models))
         .route("/v1/prices", get(prices))
         .route("/models", get(models))
@@ -208,6 +203,18 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/metrics", get(metrics))
         .route("/logs", get(logs_index))
         .route("/logs/{alias}", get(log_tail))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(CorsLayer::permissive())
+        .with_state(hub)
+}
+
+pub fn ui_router(hub: Arc<Hub>) -> Router {
+    Router::<Arc<Hub>>::new()
+        .route("/runtime/api/state", get(ui_state))
+        .route("/runtime/api/metrics", get(ui_metrics))
+        .route("/runtime/api/logs/{alias}", get(ui_log))
+        .route("/runtime/api/presets/{name}/start", post(admin_start))
+        .route("/runtime/api/presets/{name}/stop", post(admin_stop))
         .fallback(crate::ui_proxy::handle)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(CorsLayer::permissive())
@@ -881,10 +888,19 @@ async fn log_tail(
 
 pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     let cfg = hub.cfg.clone();
-    let app = Arc::new(router(hub));
+    let app = Arc::new(router(hub.clone()));
+    let ui_app = Arc::new(ui_router(hub));
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("binding {}", cfg.listen))?;
+    let ui_listener = match &cfg.ui_listen {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding UI {}", addr))?,
+        ),
+        None => None,
+    };
     let acceptor = match &cfg.tls {
         Some(t) => Some(build_tls_acceptor(t)?),
         None => None,
@@ -898,35 +914,34 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
             " (plain HTTP)"
         }
     );
+    if let Some(addr) = &cfg.ui_listen {
+        eprintln!(
+            "aigw control panel listening on {}{}",
+            addr,
+            if cfg.tls.is_some() {
+                " (TLS)"
+            } else {
+                " (plain HTTP)"
+            }
+        );
+    }
     loop {
         tokio::select! {
             acc = listener.accept() => {
-                let (stream, peer) = match acc {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("aigw: accept failed: {e}");
-                        continue;
-                    }
-                };
-                let peer_addr = PeerAddr(peer);
-                let app = app.clone();
-                if let Some(tls) = acceptor.clone() {
-                    tokio::spawn(async move {
-                        match tls.accept(stream).await {
-                            Ok(stream) => {
-                                serve_conn(stream, app, peer_addr).await;
-                            }
-                            Err(e) => {
-                                // handshake failures are normal noise (port
-                                // scans, plain-HTTP probes); stay quiet
-                                let _ = e;
-                            }
-                        }
-                    });
-                } else {
-                    tokio::spawn(async move {
-                        serve_conn(stream, app, peer_addr).await;
-                    });
+                match acc {
+                    Ok((stream, peer)) => spawn_conn(stream, app.clone(), PeerAddr(peer), acceptor.clone()),
+                    Err(e) => eprintln!("aigw: accept failed: {e}"),
+                }
+            }
+            acc = async {
+                match &ui_listener {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending::<std::io::Result<(tokio::net::TcpStream, SocketAddr)>>().await,
+                }
+            } => {
+                match acc {
+                    Ok((stream, peer)) => spawn_conn(stream, ui_app.clone(), PeerAddr(peer), acceptor.clone()),
+                    Err(e) => eprintln!("aigw: UI accept failed: {e}"),
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -935,6 +950,25 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
             }
         }
     }
+}
+
+fn spawn_conn<I>(
+    stream: I,
+    app: Arc<Router>,
+    peer: PeerAddr,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Some(tls) = tls {
+            if let Ok(stream) = tls.accept(stream).await {
+                serve_conn(stream, app, peer).await;
+            }
+        } else {
+            serve_conn(stream, app, peer).await;
+        }
+    });
 }
 
 /// Per-connection service: stamps the real peer address into request

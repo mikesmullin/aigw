@@ -44,7 +44,7 @@ curl http://127.0.0.1:1234/v1/chat/completions \
   -d '{"model":"default","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-Open the [runtime dashboard](http://127.0.0.1:1234/runtime) to check GPU
+Open the [runtime dashboard](http://127.0.0.1:3019/runtime) to check GPU
 usage or stop the model. This example accepts local connections only. See
 [configuration](AGENTS.md#configuration) to connect other machines or add
 a hosted model.
