@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
@@ -103,10 +104,8 @@ fn extract_api_keys(headers: &HeaderMap) -> Vec<String> {
     keys
 }
 
-/// Reachability (allowed_cidrs, real peer) then key gate (no_key_peers
-/// exempt). Loopback always passes the CIDR gate; key exemption follows
-/// `no_key_peers` (which includes loopback by default).
-pub fn authorize(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Reachability gate (allowed_cidrs, real peer). Loopback always passes.
+pub fn reachable(cfg: &Config, peer: SocketAddr) -> Result<(), ApiError> {
     let ip = normalize_ip(peer.ip());
     let auth: &AuthConfig = &cfg.auth;
     if !auth.allowed_cidrs.is_empty() && !ip.is_loopback() {
@@ -119,6 +118,16 @@ pub fn authorize(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> Result<
             ));
         }
     }
+    Ok(())
+}
+
+/// Reachability (allowed_cidrs, real peer) then key gate (no_key_peers
+/// exempt). Loopback always passes the CIDR gate; key exemption follows
+/// `no_key_peers` (which includes loopback by default).
+pub fn authorize(cfg: &Config, peer: SocketAddr, headers: &HeaderMap) -> Result<(), ApiError> {
+    reachable(cfg, peer)?;
+    let ip = normalize_ip(peer.ip());
+    let auth: &AuthConfig = &cfg.auth;
     // Key waiver is strict: only peers listed in `no_key_peers` skip the Bearer
     // key (plan: "Bearer key waived only for no_key_peers"; defaults list
     // loopback). Entries must be IP literals.
@@ -213,8 +222,8 @@ pub fn ui_router(hub: Arc<Hub>) -> Router {
         .route("/runtime/api/state", get(ui_state))
         .route("/runtime/api/metrics", get(ui_metrics))
         .route("/runtime/api/logs/{alias}", get(ui_log))
-        .route("/runtime/api/presets/{name}/start", post(admin_start))
-        .route("/runtime/api/presets/{name}/stop", post(admin_stop))
+        .route("/runtime/api/presets/{name}/start", post(ui_admin_start))
+        .route("/runtime/api/presets/{name}/stop", post(ui_admin_stop))
         .fallback(crate::ui_proxy::handle)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(CorsLayer::permissive())
@@ -633,6 +642,26 @@ async fn admin_start(
     if let Err(e) = require_loopback(peer.0) {
         return e.into_response();
     }
+    admin_start_inner(hub, name, q).await
+}
+
+async fn ui_admin_start(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(e) = reachable(&hub.cfg, peer.0) {
+        return e.into_response();
+    }
+    admin_start_inner(hub, name, q).await
+}
+
+async fn admin_start_inner(
+    hub: Arc<Hub>,
+    name: String,
+    q: HashMap<String, String>,
+) -> Response {
     let block: u64 = q
         .get("block_secs")
         .and_then(|s| s.parse().ok())
@@ -670,6 +699,21 @@ async fn admin_stop(
     if let Err(e) = require_loopback(peer.0) {
         return e.into_response();
     }
+    admin_stop_inner(hub, name).await
+}
+
+async fn ui_admin_stop(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = reachable(&hub.cfg, peer.0) {
+        return e.into_response();
+    }
+    admin_stop_inner(hub, name).await
+}
+
+async fn admin_stop_inner(hub: Arc<Hub>, name: String) -> Response {
     match hub.stop_preset(&name).await {
         Ok(phase) => Json(json!({"status": phase.as_str(), "preset": name})).into_response(),
         Err(e) => ApiError::new(400, "stop_failed", e.to_string()).into_response(),
@@ -764,21 +808,31 @@ async fn admin_turns(
     }
 }
 
-async fn ui_state(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
-    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+async fn ui_state(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+) -> Response {
+    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
     Json(json!({"available": true, "state": hub.state_snapshot().await})).into_response()
 }
 
-async fn ui_metrics(State(hub): State<Arc<Hub>>, peer: PeerAddr) -> Response {
-    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+async fn ui_metrics(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+) -> Response {
+    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
     let (uptime, models) = hub.metrics_gauges().await;
     let mut text = crate::metrics::host_text();
     text.push_str(&crate::metrics::service_text(uptime, &models));
     Json(crate::ui_metrics::snapshot(&text)).into_response()
 }
 
-async fn ui_log(State(hub): State<Arc<Hub>>, peer: PeerAddr, Path(alias): Path<String>) -> Response {
-    if let Err(e) = require_loopback(peer.0) { return e.into_response(); }
+async fn ui_log(
+    State(hub): State<Arc<Hub>>,
+    peer: PeerAddr,
+    Path(alias): Path<String>,
+) -> Response {
+    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
     if !hub.preset_aliases().iter().any(|a| *a == alias) {
         return ApiError::new(404, "unknown_preset", "unknown preset").into_response();
     }
@@ -952,23 +1006,74 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     }
 }
 
-fn spawn_conn<I>(
-    stream: I,
+fn spawn_conn(
+    stream: tokio::net::TcpStream,
     app: Arc<Router>,
     peer: PeerAddr,
     tls: Option<tokio_rustls::TlsAcceptor>,
-) where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+) {
     tokio::spawn(async move {
-        if let Some(tls) = tls {
+        let Some(tls) = tls else {
+            serve_conn(stream, app, peer).await;
+            return;
+        };
+        let mut first = [0u8; 1];
+        match stream.peek(&mut first).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if first[0] == 0x16 {
             if let Ok(stream) = tls.accept(stream).await {
                 serve_conn(stream, app, peer).await;
             }
         } else {
-            serve_conn(stream, app, peer).await;
+            redirect_http(stream).await;
         }
     });
+}
+
+async fn redirect_http(stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut line)).await;
+    let Ok(Ok(n)) = read else { return };
+    if n == 0 { return }
+    let target = String::from_utf8_lossy(&line)
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    let mut host = String::new();
+    loop {
+        let mut h = Vec::new();
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut h)).await else { return };
+        if n == 0 { return }
+        let text = String::from_utf8_lossy(&h);
+        if text.trim().is_empty() { break }
+        if let Some((k, v)) = text.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                host = v.trim().to_string();
+            }
+        }
+    }
+    let port = reader.get_ref().local_addr().map(|a| a.port()).unwrap_or(443);
+    let authority = if host.contains(':') {
+        host
+    } else if host.is_empty() {
+        format!("localhost:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let _ = reader
+        .get_mut()
+        .write_all(
+            format!(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{authority}{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
 }
 
 /// Per-connection service: stamps the real peer address into request

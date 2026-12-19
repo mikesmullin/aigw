@@ -71,11 +71,14 @@ remote:
   `no_key_peers` skip the key check.
 - The listener uses HTTP by default. To serve HTTPS, set `tls.cert` and
   `tls.key` to the certificate and private key paths. Relative paths resolve
-  from the configuration file's directory.
+  from the configuration file's directory. With TLS configured, plain-HTTP
+  requests to either port get a 301 redirect to the same `https://` URL.
 - The control panel is served separately on `ui_listen` (default
-  `127.0.0.1:3019`, loopback only, same TLS setting as `listen`) at
-  `/runtime`, with its `/runtime/api/*` endpoints. Set `ui_listen: ""` to
-  disable it. The API listener does not serve the panel.
+  `0.0.0.0:3019`, same TLS setting as `listen`) at `/runtime`, with its
+  `/runtime/api/*` endpoints. Both assets and API are available to peers
+  allowed by `allowed_cidrs` without a key; empty `allowed_cidrs` leaves
+  the panel open to any peer that can reach the port. Set
+  `ui_listen: ""` to disable it. The API listener does not serve the panel.
 - Local presets use `model` for a GGUF file or `server_bin` and `artifact`
   for a custom backend. `args` accepts flags and pairs. Set `--port` to a
   different port from the gateway. Adjust `context_window`, `health_path`
@@ -126,7 +129,7 @@ lock files to adopt surviving processes when the gateway restarts.
 | `POST /admin/presets/{name}/start`, `POST /admin/presets/{name}/stop` | Control a local preset from loopback |
 | `POST /admin/turns`, `POST /admin/abort` | Register turns or abort in-flight work |
 | `GET /state`, `GET /metrics`, `GET /logs/{alias}` | Inspect state, Prometheus metrics and log tails |
-| `GET /runtime` (on `ui_listen`, default `127.0.0.1:3019`) | View the dashboard and control presets from loopback |
+| `GET /runtime` (on `ui_listen`, default `0.0.0.0:3019`) | View the dashboard and control presets |
 
 ## User systemd service
 

@@ -16,7 +16,6 @@
 //!   `context_window` (local/inference); both are accepted, neither is normalized.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -344,7 +343,7 @@ impl Config {
         let listen = raw.listen.trim().to_string();
         let listen_port = parse_listen_port(&listen)?;
         let ui_listen = match raw.ui_listen.as_deref() {
-            None => Some("127.0.0.1:3019".to_string()),
+            None => Some("0.0.0.0:3019".to_string()),
             Some(s) if s.trim().is_empty() => None,
             Some(s) => Some(s.trim().to_string()),
         };
@@ -353,12 +352,6 @@ impl Config {
                 let port = parse_listen_port(addr)?;
                 if port == listen_port {
                     bail!("ui_listen `{addr}` uses the same port as listen `{listen}` — the control panel needs its own port");
-                }
-                let host = addr.rsplit_once(':').map(|(h, _)| h.trim()).unwrap_or("");
-                let loopback = host.eq_ignore_ascii_case("localhost")
-                    || host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
-                if !loopback {
-                    bail!("ui_listen `{addr}` must be loopback-only (e.g. 127.0.0.1:3019)");
                 }
                 Some(port)
             }

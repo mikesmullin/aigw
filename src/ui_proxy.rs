@@ -1,16 +1,20 @@
+use std::sync::Arc;
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::hub::Hub;
 use crate::server::PeerAddr;
 
-pub async fn handle(mut req: Request<Body>) -> Response<Body> {
+pub async fn handle(State(hub): State<Arc<Hub>>, mut req: Request<Body>) -> Response<Body> {
     let path = req.uri().path();
     if req.method() != axum::http::Method::GET || !(matches!(path, "/runtime" | "/app.mjs" | "/hot.mjs" | "/kit.css" | "/styles.css" | "/favicon.png" | "/api/config" | "/__m_hmr") || path.starts_with("/pkg/") || path.starts_with("/vendor/")) {
         return crate::err::ApiError::new(404, "not_found", format!("Not found: {} {}", req.method(), path)).into_response();
     }
     let peer = req.extensions().get::<PeerAddr>().copied();
-    if !peer.is_some_and(|p| p.0.ip().is_loopback()) { return StatusCode::FORBIDDEN.into_response(); }
+    let Some(peer) = peer else { return StatusCode::FORBIDDEN.into_response(); };
+    if let Err(e) = crate::server::reachable(&hub.cfg, peer.0) { return e.into_response(); }
     let target = format!("127.0.0.1:{}", port());
     if path == "/__m_hmr" {
         let mut upstream = match tokio::net::TcpStream::connect(&target).await { Ok(v) => v, Err(_) => return StatusCode::BAD_GATEWAY.into_response() };
