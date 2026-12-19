@@ -559,7 +559,7 @@ impl Hub {
                         Class::Eventual
                     }
                 }
-                Some(Phase::Starting) => Class::Eventual,
+                Some(Phase::Starting | Phase::Stopping) => Class::Eventual,
                 _ if inner.pending.iter().any(|op| op.target == alias && matches!(op.status, PendingStatus::Pending | PendingStatus::Executing))
                     || !self.blockers_for(alias, phases).is_empty() => Class::Eventual,
                 _ => Class::Unavailable,
@@ -592,21 +592,28 @@ impl Hub {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             let phases = self.rt.phases().await;
-            let (changed, target) = {
-                let mut inner = self.inner.lock().await;
-                let forgot = self.forget_lost_presets(&mut inner, &phases);
-                let changed = forgot | self.grant_pass(&mut inner, &phases);
-                let target = inner.waiters.iter().flat_map(|w| &w.prefs).filter_map(|r| r.strip_prefix("local:"))
-                    .find(|alias| self.cfg.local.get(*alias).is_some_and(|p| p.enabled)
-                        && !matches!(phases.get(*alias), Some(Phase::Running | Phase::Starting))
-                        && !self.blockers_for(alias, &phases).is_empty()
-                        && !inner.pending.iter().any(|op| matches!(op.status, PendingStatus::Pending | PendingStatus::Executing)))
-                    .map(str::to_string);
-                (changed, target)
+            let target = {
+                let inner = self.inner.lock().await;
+                if inner.pending.iter().any(|op| matches!(op.status, PendingStatus::Pending | PendingStatus::Executing)) {
+                    None
+                } else {
+                    inner.waiters.iter()
+                        .find(|w| !w.prefs.iter().any(|r| self.classify(r, &inner, &phases) == Class::Servable))
+                        .and_then(|w| w.prefs.iter().filter_map(|r| r.strip_prefix("local:"))
+                            .find(|alias| self.cfg.local.get(*alias).is_some_and(|p| p.enabled)
+                                && !matches!(phases.get(*alias), Some(Phase::Running | Phase::Starting | Phase::Stopping)))
+                            .map(str::to_string))
+                }
             };
             if let Some(target) = target {
                 let _ = self.start_preset(&target, 0).await;
             }
+            let phases = self.rt.phases().await;
+            let changed = {
+                let mut inner = self.inner.lock().await;
+                let forgot = self.forget_lost_presets(&mut inner, &phases);
+                forgot | self.grant_pass(&mut inner, &phases)
+            };
             if changed {
                 self.write_state_file().await;
             }
