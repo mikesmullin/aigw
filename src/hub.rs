@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use arc_swap::ArcSwap;
 use serde_json::json;
 use tokio::sync::{oneshot, Mutex, Notify};
 
@@ -176,12 +177,12 @@ struct Inner {
 }
 
 pub struct Hub {
-    pub cfg: Arc<Config>,
+    pub cfg: ArcSwap<Config>,
     rt: Arc<Runtime>,
     cache_dir: PathBuf,
     created: Instant,
     inner: Mutex<Inner>,
-    notify: Notify,
+    pub notify: Notify,
     arc: std::sync::Mutex<Option<Arc<Hub>>>,
 }
 
@@ -189,7 +190,7 @@ impl Hub {
     pub fn new(rt: Arc<Runtime>) -> Hub {
         let cache_dir = rt.cache_dir.clone();
         Hub {
-            cfg: rt.cfg.clone(),
+            cfg: ArcSwap::from(rt.cfg.load_full()),
             rt,
             cache_dir,
             created: Instant::now(),
@@ -224,7 +225,8 @@ impl Hub {
     }
 
     pub fn preset_aliases(&self) -> Vec<String> {
-        self.cfg.local.keys().cloned().collect()
+        let cfg = self.cfg.load_full();
+        cfg.local.keys().cloned().collect()
     }
 
     pub fn http(&self) -> reqwest::Client {
@@ -243,7 +245,8 @@ impl Hub {
     /// target is `exclusive` — every other running preset, and — when any
     /// *other* running preset is `exclusive` — that preset.
     fn blockers_for(&self, alias: &str, phases: &HashMap<String, Phase>) -> Vec<String> {
-        let Some(p) = self.cfg.local.get(alias) else {
+        let cfg = self.cfg.load_full();
+        let Some(p) = cfg.local.get(alias) else {
             return Vec::new();
         };
         let mut blockers: Vec<String> = Vec::new();
@@ -255,14 +258,12 @@ impl Hub {
             {
                 continue;
             }
-            let other_exclusive = self
-                .cfg
+            let other_exclusive = cfg
                 .local
                 .get(other)
                 .map(|o| o.exclusive)
                 .unwrap_or(false);
-            let same_port = self
-                .cfg
+            let same_port = cfg
                 .local
                 .get(other)
                 .map(|o| o.port == p.port)
@@ -276,7 +277,8 @@ impl Hub {
     }
 
     pub async fn start_preset(&self, alias: &str, block_secs: u64) -> Result<HubStart> {
-        if !self.cfg.local.contains_key(alias) {
+        let cfg = self.cfg.load_full();
+        if !cfg.local.contains_key(alias) {
             return Err(anyhow::anyhow!("unknown preset `{alias}`"));
         }
         let phases = self.rt.phases().await;
@@ -297,7 +299,7 @@ impl Hub {
                 let phases = self.rt.phases().await;
                 let blockers = self.blockers_for(alias, &phases);
                 if blockers.is_empty() {
-                    let port = self.cfg.local.get(alias).map(|p| p.port).unwrap_or(0);
+                    let port = cfg.local.get(alias).map(|p| p.port).unwrap_or(0);
                     Ok(HubStart::Error(format!(
                         "port {port} is held by a process aigw does not manage \
                          (stale preset process?) — free it and retry"
@@ -401,7 +403,8 @@ impl Hub {
 
     /// One grant pass. Returns true when state changed (caller persists).
     fn grant_pass(&self, inner: &mut Inner, phases: &HashMap<String, Phase>) -> bool {
-        let max_wait = Duration::from_secs(self.cfg.queue.max_wait_secs);
+        let cfg = self.cfg.load_full();
+        let max_wait = Duration::from_secs(cfg.queue.max_wait_secs);
         let mut notified = false;
         let mut i = 0;
         while i < inner.waiters.len() {
@@ -540,8 +543,9 @@ impl Hub {
         inner: &Inner,
         phases: &HashMap<String, Phase>,
     ) -> Class {
+        let cfg = self.cfg.load_full();
         if let Some(alias) = reference.strip_prefix("local:") {
-            let Some(p) = self.cfg.local.get(alias) else {
+            let Some(p) = cfg.local.get(alias) else {
                 return Class::Unknown;
             };
             if !p.enabled {
@@ -566,7 +570,7 @@ impl Hub {
             };
         }
         if let Some((provider, alias)) = reference.split_once(':') {
-            if let Some(pv) = self.cfg.remote.get(provider) {
+            if let Some(pv) = cfg.remote.get(provider) {
                 if let Some(m) = pv.models.get(alias) {
                     if !m.enabled {
                         return Class::Disabled;
@@ -592,6 +596,7 @@ impl Hub {
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             let phases = self.rt.phases().await;
+            let cfg = self.cfg.load_full();
             let target = {
                 let inner = self.inner.lock().await;
                 if inner.pending.iter().any(|op| matches!(op.status, PendingStatus::Pending | PendingStatus::Executing)) {
@@ -600,7 +605,7 @@ impl Hub {
                     inner.waiters.iter()
                         .find(|w| !w.prefs.iter().any(|r| self.classify(r, &inner, &phases) == Class::Servable))
                         .and_then(|w| w.prefs.iter().filter_map(|r| r.strip_prefix("local:"))
-                            .find(|alias| self.cfg.local.get(*alias).is_some_and(|p| p.enabled)
+                            .find(|alias| cfg.local.get(*alias).is_some_and(|p| p.enabled)
                                 && !matches!(phases.get(*alias), Some(Phase::Running | Phase::Starting | Phase::Stopping)))
                             .map(str::to_string))
                 }
@@ -807,8 +812,9 @@ impl Hub {
         if !matches!(phase, Phase::Running | Phase::Starting) {
             return (true, vec![]);
         }
+        let cfg = self.cfg.load_full();
         let r = format!("local:{blocker}");
-        let quiet = self.cfg.queue.quiet_timeout_secs;
+        let quiet = cfg.queue.quiet_timeout_secs;
         let mut reasons = Vec::new();
         if let Some(n) = inner.in_flight.get(&r).filter(|n| **n > 0) {
             reasons.push(format!("{r}: {n} in-flight"));
@@ -833,7 +839,7 @@ impl Hub {
         // A turn naming the literal `default` needs whichever preset
         // `default` currently resolves to (chat forwards it verbatim).
         if inner.turns.values().any(|t| t.models.iter().any(|m| m == "default"))
-            && Self::default_target(&self.cfg, phases).as_deref() == Some(r.as_str())
+            && Self::default_target(&cfg, phases).as_deref() == Some(r.as_str())
         {
             reasons.push(format!("{r}: active default turn"));
         }
@@ -847,7 +853,8 @@ impl Hub {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let phases = hub.rt.phases().await;
-            let gate_timeout = Duration::from_secs(hub.cfg.queue.gate_timeout_secs);
+            let cfg = hub.cfg.load_full();
+            let gate_timeout = Duration::from_secs(cfg.queue.gate_timeout_secs);
             let mut due: Vec<(u64, String, Vec<String>)> = Vec::new();
             {
                 let mut inner = hub.inner.lock().await;
@@ -950,9 +957,9 @@ impl Hub {
     /// Background: expire idle sessions, stale affinity, dead turn records.
     /// (Phase 3.14 sweeper; Q2-b quiet release.)
     pub async fn sweeper_loop(&self) {
-        let quiet = self.cfg.queue.quiet_timeout_secs;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            let quiet = self.cfg.load_full().queue.quiet_timeout_secs;
             let mut inner = self.inner.lock().await;
             inner
                 .sessions
@@ -981,8 +988,9 @@ impl Hub {
     pub async fn state_snapshot(&self) -> serde_json::Value {
         let presets = self.rt.snapshot().await;
         let phases = self.rt.phases().await;
+        let cfg = self.cfg.load_full();
         let inner = self.inner.lock().await;
-        let quiet = self.cfg.queue.quiet_timeout_secs;
+        let quiet = cfg.queue.quiet_timeout_secs;
 
         let preset_json: Vec<serde_json::Value> = presets
             .iter()
@@ -993,11 +1001,11 @@ impl Hub {
                     "host": p.host, "port": p.port, "enabled": p.enabled,
                     "concurrency": p.concurrency, "context_window": p.context_window,
                     "server_process": p.server_process,
-                    "exclusive": self.cfg.local.get(&p.alias).map(|c| c.exclusive).unwrap_or(false),
-                    "llm": self.cfg.local.get(&p.alias).map(|c| c.llm).unwrap_or(false),
-                    "jev": self.cfg.local.get(&p.alias).map(|c| c.jev).unwrap_or(false),
-                    "vlm": self.cfg.local.get(&p.alias).map(|c| c.vlm).unwrap_or(false),
-                    "image": self.cfg.local.get(&p.alias).and_then(|c| c.image),
+                    "exclusive": cfg.local.get(&p.alias).map(|c| c.exclusive).unwrap_or(false),
+                    "llm": cfg.local.get(&p.alias).map(|c| c.llm).unwrap_or(false),
+                    "jev": cfg.local.get(&p.alias).map(|c| c.jev).unwrap_or(false),
+                    "vlm": cfg.local.get(&p.alias).map(|c| c.vlm).unwrap_or(false),
+                    "image": cfg.local.get(&p.alias).and_then(|c| c.image),
                     "in_flight": inner.in_flight.get(&r).copied().unwrap_or(0),
                     "uptime_secs": p.uptime_secs, "last_error": p.last_error,
                     "restarts": p.restarts, "log": p.log,
@@ -1032,7 +1040,7 @@ impl Hub {
                 }),
             );
         }
-        for (pname, pv) in self.cfg.remote.iter() {
+        for (pname, pv) in cfg.remote.iter() {
             for (alias, m) in pv.models.iter() {
                 let r = format!("{pname}:{alias}");
                 models.insert(
@@ -1088,8 +1096,7 @@ impl Hub {
             })
             .collect();
 
-        let gates: Vec<serde_json::Value> = self
-            .cfg
+        let gates: Vec<serde_json::Value> = cfg
             .local
             .keys()
             .map(|alias| {
@@ -1132,16 +1139,16 @@ impl Hub {
         json!({
             "service": "aigw",
             "uptime_secs": self.started_secs(),
-            "default_model": self.cfg.default_model,
+            "default_model": cfg.default_model,
             "presets": preset_json,
             "pending_swaps": pending,
             "models": models,
             "queue": {
                 "waiting": inner.waiters.len(),
-                "max_wait_secs": self.cfg.queue.max_wait_secs,
+                "max_wait_secs": cfg.queue.max_wait_secs,
                 "quiet_timeout_secs": quiet,
-                "keep_warm_secs": self.cfg.queue.keep_warm_secs,
-                "gate_timeout_secs": self.cfg.queue.gate_timeout_secs,
+                "keep_warm_secs": cfg.queue.keep_warm_secs,
+                "gate_timeout_secs": cfg.queue.gate_timeout_secs,
                 "per_model_waiting": waiting,
             },
             "sessions": sessions,
@@ -1155,12 +1162,13 @@ impl Hub {
     }
 
     pub async fn metrics_gauges(&self) -> (u64, Vec<(String, usize, usize)>) {
+        let cfg = self.cfg.load_full();
         let inner = self.inner.lock().await;
         let mut refs: BTreeMap<String, usize> = BTreeMap::new();
-        for alias in self.cfg.local.keys() {
+        for alias in cfg.local.keys() {
             refs.insert(format!("local:{alias}"), 0);
         }
-        for (pname, pv) in self.cfg.remote.iter() {
+        for (pname, pv) in cfg.remote.iter() {
             for alias in pv.models.keys() {
                 refs.insert(format!("{pname}:{alias}"), 0);
             }
@@ -1184,7 +1192,8 @@ impl Hub {
 
     pub async fn running_default(&self) -> Option<String> {
         let phases = self.rt.phases().await;
-        Self::running_target(&self.cfg, &phases)
+        let cfg = self.cfg.load_full();
+        Self::running_target(&cfg, &phases)
     }
 
     /// First running, enabled local preset marked `llm` — what the literal

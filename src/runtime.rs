@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use arc_swap::ArcSwap;
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
 
@@ -89,7 +90,7 @@ struct State {
 }
 
 pub struct Runtime {
-    pub cfg: Arc<Config>,
+    pub cfg: ArcSwap<Config>,
     pub http: reqwest::Client,
     pub cache_dir: PathBuf,
     state: Mutex<State>,
@@ -121,7 +122,7 @@ impl Runtime {
             );
         }
         Ok(Runtime {
-            cfg,
+            cfg: ArcSwap::from(cfg),
             http,
             cache_dir,
             state: Mutex::new(State { presets }),
@@ -150,6 +151,7 @@ impl Runtime {
 
     pub fn preset(&self, alias: &str) -> Result<LocalPreset> {
         self.cfg
+            .load_full()
             .local
             .get(alias)
             .cloned()
@@ -162,8 +164,9 @@ impl Runtime {
 
     pub async fn snapshot(&self) -> Vec<PresetInfo> {
         let st = self.state.lock().await;
+        let cfg = self.cfg.load_full();
         let mut out = Vec::new();
-        for (alias, p) in self.cfg.local.iter() {
+        for (alias, p) in cfg.local.iter() {
             let rec = st.presets.get(alias);
             out.push(PresetInfo {
                 alias: alias.clone(),
@@ -190,6 +193,28 @@ impl Runtime {
     pub async fn phases(&self) -> HashMap<String, Phase> {
         let st = self.state.lock().await;
         st.presets.iter().map(|(a, r)| (a.clone(), r.phase)).collect()
+    }
+
+    pub async fn sync_presets(&self, cfg: &Config) {
+        let mut st = self.state.lock().await;
+        for alias in cfg.local.keys() {
+            st.presets.entry(alias.clone()).or_insert_with(|| PresetRec {
+                phase: Phase::Stopped,
+                gen: 0,
+                pid: None,
+                child: None,
+                stop_requested: false,
+                started_at: None,
+                last_error: None,
+                restarts: 0,
+                failed_restarts: 0,
+            });
+        }
+    }
+
+    pub async fn forget_preset(&self, alias: &str) {
+        let mut st = self.state.lock().await;
+        st.presets.remove(alias);
     }
 
     // ------------------------------------------------------------------
@@ -427,7 +452,7 @@ impl Runtime {
                 let _ = std::fs::remove_file(e.path());
                 continue;
             };
-            let known = self.cfg.local.contains_key(alias);
+            let known = self.cfg.load_full().local.contains_key(alias);
             if !known || !pid_alive(pid) {
                 let _ = std::fs::remove_file(e.path());
                 let mut st = self.state.lock().await;

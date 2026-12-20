@@ -235,11 +235,12 @@ pub fn ui_router(hub: Arc<Hub>) -> Router {
 // ---------------------------------------------------------------------------
 
 async fn root(State(hub): State<Arc<Hub>>) -> Response {
+    let cfg = hub.cfg.load_full();
     Json(json!({
         "ok": true,
         "service": "aigw",
         "version": env!("CARGO_PKG_VERSION"),
-        "default_model": hub.cfg.default_model,
+        "default_model": cfg.default_model,
         "default_alias": "default",
     }))
     .into_response()
@@ -250,10 +251,11 @@ async fn models(
     peer: PeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    let cfg = hub.cfg.load_full();
+    if let Err(e) = authorize(&cfg, peer.0, &headers) {
         return e.into_response();
     }
-    let default_ref = hub.cfg.default_model.clone();
+    let default_ref = cfg.default_model.clone();
     let mut data = vec![json!({
         "id": "default",
         "object": "model",
@@ -261,7 +263,7 @@ async fn models(
         "owned_by": "aigw",
         "root": default_ref,
     })];
-    for (alias, p) in hub.cfg.local.iter() {
+    for (alias, p) in cfg.local.iter() {
         let r = format!("local:{alias}");
         data.push(json!({
             "id": r,
@@ -278,7 +280,7 @@ async fn models(
             "price": p.price.to_json(),
         }));
     }
-    for (pname, pv) in hub.cfg.remote.iter() {
+    for (pname, pv) in cfg.remote.iter() {
         for (alias, m) in pv.models.iter() {
             let r = format!("{pname}:{alias}");
             data.push(json!({
@@ -307,14 +309,15 @@ async fn prices(
     peer: PeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    let cfg = hub.cfg.load_full();
+    if let Err(e) = authorize(&cfg, peer.0, &headers) {
         return e.into_response();
     }
     let mut out = serde_json::Map::new();
-    for (alias, p) in hub.cfg.local.iter() {
+    for (alias, p) in cfg.local.iter() {
         out.insert(format!("local:{alias}"), p.price.to_json());
     }
-    for (pname, pv) in hub.cfg.remote.iter() {
+    for (pname, pv) in cfg.remote.iter() {
         for alias in pv.models.keys() {
             if let Some(m) = pv.models.get(alias) {
                 out.insert(format!("{pname}:{alias}"), m.price.to_json());
@@ -335,7 +338,7 @@ async fn resolve_prefs(
     headers: &HeaderMap,
     body_model: Option<&str>,
 ) -> (Vec<String>, Option<ApiError>) {
-    let cfg = &hub.cfg;
+    let cfg = hub.cfg.load_full();
     let requested = body_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -408,7 +411,7 @@ async fn chat(
 ) -> Response {
     let headers = req.headers().clone();
     let body = req.into_body();
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    if let Err(e) = authorize(&hub.cfg.load_full(), peer.0, &headers) {
         return e.into_response();
     }
     let bytes = match read_body(body).await {
@@ -458,7 +461,7 @@ async fn embeddings(
 ) -> Response {
     let headers = req.headers().clone();
     let body = req.into_body();
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    if let Err(e) = authorize(&hub.cfg.load_full(), peer.0, &headers) {
         return e.into_response();
     }
     let bytes = match read_body(body).await {
@@ -505,7 +508,8 @@ async fn systemone(
 ) -> Response {
     let headers = req.headers().clone();
     let body = req.into_body();
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    let cfg = hub.cfg.load_full();
+    if let Err(e) = authorize(&cfg, peer.0, &headers) {
         return e.into_response();
     }
     let bytes = match read_body(body).await {
@@ -534,7 +538,7 @@ async fn systemone(
         )
         .into_response();
     };
-    let reference = match hub.cfg.resolve_ref(&target) {
+    let reference = match cfg.resolve_ref(&target) {
         Ok(crate::config::ResolvedRef::Local(p)) => format!("local:{}", p.alias),
         Ok(crate::config::ResolvedRef::Remote(_)) => {
             return ApiError::new(
@@ -583,7 +587,8 @@ async fn local_proxy(
     let uri = req.uri().clone();
     let headers = req.headers().clone();
     let body = req.into_body();
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    let cfg = hub.cfg.load_full();
+    if let Err(e) = authorize(&cfg, peer.0, &headers) {
         return e.into_response();
     }
     let path = uri.path().to_string();
@@ -598,7 +603,7 @@ async fn local_proxy(
     if alias.is_empty() || alias.contains("..") || alias.contains('/') {
         return ApiError::new(400, "bad_alias", "malformed /local/<alias>/… path").into_response();
     }
-    if hub.cfg.local.get(&alias).is_none() {
+    if cfg.local.get(&alias).is_none() {
         return ApiError::new(
             400,
             "unknown_preset",
@@ -651,7 +656,7 @@ async fn ui_admin_start(
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(e) = reachable(&hub.cfg, peer.0) {
+    if let Err(e) = reachable(&hub.cfg.load_full(), peer.0) {
         return e.into_response();
     }
     admin_start_inner(hub, name, q).await
@@ -707,7 +712,7 @@ async fn ui_admin_stop(
     peer: PeerAddr,
     Path(name): Path<String>,
 ) -> Response {
-    if let Err(e) = reachable(&hub.cfg, peer.0) {
+    if let Err(e) = reachable(&hub.cfg.load_full(), peer.0) {
         return e.into_response();
     }
     admin_stop_inner(hub, name).await
@@ -812,7 +817,7 @@ async fn ui_state(
     State(hub): State<Arc<Hub>>,
     peer: PeerAddr,
 ) -> Response {
-    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
+    if let Err(e) = reachable(&hub.cfg.load_full(), peer.0) { return e.into_response(); }
     Json(json!({"available": true, "state": hub.state_snapshot().await})).into_response()
 }
 
@@ -820,7 +825,7 @@ async fn ui_metrics(
     State(hub): State<Arc<Hub>>,
     peer: PeerAddr,
 ) -> Response {
-    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
+    if let Err(e) = reachable(&hub.cfg.load_full(), peer.0) { return e.into_response(); }
     let (uptime, models) = hub.metrics_gauges().await;
     let mut text = crate::metrics::host_text();
     text.push_str(&crate::metrics::service_text(uptime, &models));
@@ -832,7 +837,7 @@ async fn ui_log(
     peer: PeerAddr,
     Path(alias): Path<String>,
 ) -> Response {
-    if let Err(e) = reachable(&hub.cfg, peer.0) { return e.into_response(); }
+    if let Err(e) = reachable(&hub.cfg.load_full(), peer.0) { return e.into_response(); }
     if !hub.preset_aliases().iter().any(|a| *a == alias) {
         return ApiError::new(404, "unknown_preset", "unknown preset").into_response();
     }
@@ -854,7 +859,7 @@ async fn metrics(
     peer: PeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    if let Err(e) = authorize(&hub.cfg.load_full(), peer.0, &headers) {
         return e.into_response();
     }
     let (uptime, models) = hub.metrics_gauges().await;
@@ -873,7 +878,7 @@ async fn logs_index(
     peer: PeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    if let Err(e) = authorize(&hub.cfg.load_full(), peer.0, &headers) {
         return e.into_response();
     }
     let rows: Vec<Value> = hub
@@ -900,7 +905,7 @@ async fn log_tail(
     Path(alias): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(e) = authorize(&hub.cfg, peer.0, &headers) {
+    if let Err(e) = authorize(&hub.cfg.load_full(), peer.0, &headers) {
         return e.into_response();
     }
     if !hub.preset_aliases().iter().any(|a| *a == alias) {
@@ -941,7 +946,7 @@ async fn log_tail(
 // ---------------------------------------------------------------------------
 
 pub async fn serve(hub: Arc<Hub>) -> Result<()> {
-    let cfg = hub.cfg.clone();
+    let cfg = hub.cfg.load_full();
     let app = Arc::new(router(hub.clone()));
     let ui_app = Arc::new(ui_router(hub));
     let listener = tokio::net::TcpListener::bind(&cfg.listen)

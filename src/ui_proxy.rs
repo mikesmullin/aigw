@@ -14,7 +14,7 @@ pub async fn handle(State(hub): State<Arc<Hub>>, mut req: Request<Body>) -> Resp
     }
     let peer = req.extensions().get::<PeerAddr>().copied();
     let Some(peer) = peer else { return StatusCode::FORBIDDEN.into_response(); };
-    if let Err(e) = crate::server::reachable(&hub.cfg, peer.0) { return e.into_response(); }
+    if let Err(e) = crate::server::reachable(&hub.cfg.load_full(), peer.0) { return e.into_response(); }
     let target = format!("127.0.0.1:{}", port());
     if path == "/__m_hmr" {
         let mut upstream = match tokio::net::TcpStream::connect(&target).await { Ok(v) => v, Err(_) => return StatusCode::BAD_GATEWAY.into_response() };

@@ -12,6 +12,7 @@ mod server;
 mod upstream;
 mod ui_metrics;
 mod ui_proxy;
+mod watch;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,12 +122,13 @@ fn run() -> Result<()> {
     let hub = Arc::new(hub::Hub::new(rt.clone()));
     hub.set_arc(hub.clone());
 
+    let hub_cfg = hub.cfg.load_full();
     eprintln!(
         "aigw: config {} — {} local presets, {} remote providers, default_model={:?}",
-        hub.cfg.path.display(),
-        hub.cfg.local.len(),
-        hub.cfg.remote.len(),
-        hub.cfg.default_model
+        hub_cfg.path.display(),
+        hub_cfg.local.len(),
+        hub_cfg.remote.len(),
+        hub_cfg.default_model
     );
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
@@ -135,6 +137,7 @@ fn run() -> Result<()> {
         .context("tokio runtime")?;
     ui_proxy::start();
     tokio_rt.block_on(async move {
+        watch::spawn(rt.clone(), hub.clone(), config_path.clone());
         let h = hub.clone();
         tokio::spawn(async move { h.scheduler_loop().await });
         let h = hub.clone();

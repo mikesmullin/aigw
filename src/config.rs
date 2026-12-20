@@ -238,7 +238,7 @@ pub struct RemoteProvider {
     pub models: BTreeMap<String, RemoteModel>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalPreset {
     pub alias: String,
     /// Verbatim model id presented to the preset server.
@@ -277,7 +277,7 @@ pub struct QueueConfig {
     pub gate_timeout_secs: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TlsConfig {
     pub cert: PathBuf,
     pub key: PathBuf,

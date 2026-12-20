@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1"
 rustex1-devserver = { path = "/workspace/rustex1/devserver" }
 axum = "0.8"
 bytes = "1"
@@ -22,6 +23,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tower = "0.5"
 ipnet = "2"
 libc = "0.2"
+notify = "8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"

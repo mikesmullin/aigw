@@ -57,7 +57,8 @@ pub fn normalize_base(url: &str) -> String {
 }
 
 pub fn wire_for(hub: &Hub, reference: &str) -> Result<Wire, ApiError> {
-    match hub.cfg.resolve_ref(reference) {
+    let cfg = hub.cfg.load_full();
+    match cfg.resolve_ref(reference) {
         Err(e) => Err(ApiError::new(400, "unknown_model", e.to_string())),
         Ok(ResolvedRef::Local(p)) => Ok(Wire {
             kind: WireKind::Local,
@@ -76,8 +77,7 @@ pub fn wire_for(hub: &Hub, reference: &str) -> Result<Wire, ApiError> {
             strip_images: p.image == Some(false),
         }),
         Ok(ResolvedRef::Remote(m)) => {
-            let compat = hub
-                .cfg
+            let compat = cfg
                 .remote
                 .get(&m.provider)
                 .and_then(|pv| merge_json(pv.compat.as_ref(), m.compat.as_ref()));
