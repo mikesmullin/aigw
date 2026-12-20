@@ -40,6 +40,28 @@ pub const CSS: &str = r#"
   text-transform: uppercase; letter-spacing: .06em;
 }
 #runtime .met-chart-head b { font: 600 12px/1.5 var(--sans, ui-sans-serif, system-ui, sans-serif); color: var(--fg); }
+#runtime .met-chart-head > .met-chart-temp { flex: none; align-self: center; gap: 3px; }
+#runtime .met-chart-head .met-chart-temp > span { flex: 0 0 auto; min-width: auto; color: inherit; font-size: 12px; text-transform: none; letter-spacing: 0; }
+#runtime .met-chart-head.has-core-grid > span { flex: 0 0 auto; }
+#runtime .met-grid-wrap {
+  flex: 1 1 auto; min-width: 0; align-self: center;
+  display: flex; align-items: center; justify-content: center;
+}
+#runtime .met-plot { height: 30px; min-width: 0; }
+#runtime .met-plot .sparkline { display: block; width: 100%; height: 30px; }
+#runtime .core-grid {
+  width: 100%; height: 20px; display: grid; pointer-events: none;
+  grid-template-columns: repeat(32, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr); gap: 1px;
+}
+#runtime .core-cell {
+  position: relative; overflow: hidden; border-radius: 1px;
+  background: rgba(139, 155, 180, .28);
+}
+#runtime .core-fill {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  background: var(--ok); border-radius: 1px;
+}
 #runtime .met-chart-head > i { color: var(--accent-soft); font-size: 12px; line-height: 1; }
 #runtime .met-ring { width: 26px; height: 26px; flex: none; color: var(--accent); display: block; }
 #runtime .met-miniring { width: 16px; height: 16px; flex: none; color: var(--accent); }
@@ -77,20 +99,63 @@ pub const CSS: &str = r#"
 #runtime .met-name { color: var(--fg); }
 "#;
 
-fn chart(icon: &str, title: &str, value: &str, fraction: &str, history: &str) -> Node {
+fn chart(
+    icon: &str,
+    title: &str,
+    value: &str,
+    fraction: Option<&str>,
+    history: &str,
+    cores: Option<(&str, &str, &str)>,
+    grid_values: Option<&str>,
+    temp: Option<(&str, &str)>,
+) -> Node {
+    let mut head = vec![
+        Node::icon(icon),
+        m("span").child(lit(title)),
+        m("b").text(value),
+    ];
+    if let Some((st, expr)) = temp {
+        head.push(m("div").class("met-use met-chart-temp").kids(vec![
+            m("span")
+                .bind("style", &format!("'color:' + {st}.tempTone({expr})"))
+                .text(&format!("{st}.tempPair({expr})")),
+            miniring(&format!("{st}.tempFrac({expr})"), Some(&format!("{st}.tempTone({expr})"))),
+        ]));
+    }
+    if let Some(vals) = grid_values {
+        head.push(
+            m("div").class("met-grid-wrap").kids(vec![
+                m("div").class("core-grid").kids(vec![
+                    m("div")
+                        .class("core-cell")
+                        .for_each(&format!("(v, i) in ({vals})"))
+                        .key("i")
+                        .kids(vec![m("div")
+                            .class("core-fill")
+                            .bind(
+                                "style",
+                                &format!("'height:' + Math.round(Math.min(1, Math.max(0, v || 0)) * 100) + '%'"),
+                            )]),
+                ]),
+            ]),
+        );
+    }
+    if let Some(fraction) = fraction {
+        head.push(m("svg").class("met-ring").attr("viewBox", "0 0 16 16").attr("aria-hidden", "true").kids(vec![
+            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-opacity", ".22"), ("stroke-width", "2"), ("pathLength", "1")]),
+            m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", &format!("({fraction}) + ' 1'")),
+        ]));
+    }
+    let head_cls = if grid_values.is_some() {
+        "met-chart-head has-core-grid"
+    } else {
+        "met-chart-head"
+    };
     m("div")
         .class("met-chart")
         .kids(vec![
-            m("div").class("met-chart-head").kids(vec![
-                Node::icon(icon),
-                m("span").child(lit(title)),
-                m("b").text(value),
-                m("svg").class("met-ring").attr("viewBox", "0 0 16 16").attr("aria-hidden", "true").kids(vec![
-                    m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-opacity", ".22"), ("stroke-width", "2"), ("pathLength", "1")]),
-                    m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", &format!("({fraction}) + ' 1'")),
-                ]),
-            ]),
-            sparkline::view(history),
+            m("div").class(head_cls).kids(head),
+            m("div").class("met-plot").kids(vec![sparkline::view_cores(history, cores)]),
         ])
 }
 
@@ -113,6 +178,10 @@ fn miniring(fraction: &str, tone: Option<&str>) -> Node {
 
 pub fn parts(st: &str) -> Vec<Node> {
     let met = format!("{st}.metrics");
+    let core_iter = format!("(row, i) in (({met}.history && {met}.history.cpuCores) || [])");
+    let core_points = format!("{st}.spark(row, 1)");
+    let core_tone = "'color:hsl(' + Math.round((i * 137.508) % 360) + ',72%,62%)'";
+    let core_values = format!("{met}.cpuCores || []");
     let charts_left = m("div")
         .class("met-charts")
         .show(&format!("{met}.available"))
@@ -121,15 +190,21 @@ pub fn parts(st: &str) -> Vec<Node> {
                 "cpu",
                 "cpu",
                 &format!("{st}.pct({met}.cpu)"),
-                &format!("({met}.cpu || 0)"),
+                None,
                 &spark_points_expr(st, &met, "cpu", "1"),
+                Some((&core_iter, &core_points, core_tone)),
+                Some(&core_values),
+                Some((st, &format!("{met}.cpuTemp"))),
             ),
             chart(
                 "memory",
                 "memory",
                 &format!("{st}.gbPair({met}.mem.used, {met}.mem.total)"),
-                &format!("({met}.mem.used / ({met}.mem.total || 1))", ),
+                Some(&format!("({met}.mem.used / ({met}.mem.total || 1))", )),
                 &spark_points_expr(st, &met, "memUsed", &format!("({met}.mem.total || 1)")),
+                None,
+                None,
+                None,
             ),
         ]);
     let charts_right = m("div")

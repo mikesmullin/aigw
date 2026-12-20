@@ -20,6 +20,8 @@ fn label<'a>(labels: &'a [(String, String)], name: &str) -> &'a str {
 
 fn parse_prometheus(text: &str) -> Value {
     let mut cpu = 0.0f64;
+    let mut cpu_temp: Option<f64> = None;
+    let mut cpu_cores: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
     let mut mem_total = 0f64;
     let mut mem_used = 0f64;
     let mut uptime = 0f64;
@@ -43,6 +45,12 @@ fn parse_prometheus(text: &str) -> Value {
         };
         match name {
             "host_cpu_usage_ratio" => cpu = value,
+            "host_cpu_temp_celsius" => cpu_temp = Some(value),
+            "host_cpu_core_ratio" => {
+                if let Ok(core) = label(&labels, "core").parse::<usize>() {
+                    cpu_cores.insert(core, value);
+                }
+            }
             "host_mem_bytes" => match label(&labels, "which") {
                 "total" => mem_total = value,
                 "used" => mem_used = value,
@@ -109,6 +117,8 @@ fn parse_prometheus(text: &str) -> Value {
     }
     json!({
         "cpu": cpu,
+        "cpuTemp": cpu_temp,
+        "cpuCores": cpu_cores.into_values().collect::<Vec<f64>>(),
         "mem": {"total": mem_total, "used": mem_used},
         "disks": disks,
         "gpus": gpus,
@@ -127,10 +137,26 @@ fn history() -> &'static std::sync::Mutex<std::collections::VecDeque<Value>> {
 
 fn history_of(samples: &std::collections::VecDeque<Value>) -> Value {
     let mut cpu: Vec<Value> = Vec::new();
+    let mut cpu_cores: Vec<Vec<Value>> = Vec::new();
+    let mut seen = 0usize;
     let mut mem_used: Vec<Value> = Vec::new();
     let mut gpus: Vec<Value> = Vec::new();
     for s in samples {
         cpu.push(s.get("cpu").cloned().unwrap_or(json!(0.0)));
+        let cores = s.get("cpuCores").and_then(Value::as_array);
+        let n = cores.map(|a| a.len()).unwrap_or(0);
+        while cpu_cores.len() < n {
+            cpu_cores.push(vec![json!(0.0); seen]);
+        }
+        for (i, row) in cpu_cores.iter_mut().enumerate() {
+            row.push(
+                cores
+                    .and_then(|a| a.get(i))
+                    .cloned()
+                    .unwrap_or(json!(0.0)),
+            );
+        }
+        seen += 1;
         mem_used.push(s.pointer("/mem/used").cloned().unwrap_or(json!(0.0)));
         if let Some(rows) = s.get("gpus").and_then(Value::as_array) {
             for g in rows {
@@ -156,7 +182,7 @@ fn history_of(samples: &std::collections::VecDeque<Value>) -> Value {
             }
         }
     }
-    json!({"cpu": cpu, "memUsed": mem_used, "gpus": gpus})
+    json!({"cpu": cpu, "cpuCores": cpu_cores, "memUsed": mem_used, "gpus": gpus})
 }
 
 pub fn snapshot(text: &str) -> Value {

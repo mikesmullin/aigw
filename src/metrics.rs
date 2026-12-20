@@ -10,10 +10,22 @@ const DISK_FS: &[&str] = &[
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "ntfs", "ntfs3", "exfat",
 ];
 
+#[derive(Clone)]
+struct CpuTimes {
+    total: u64,
+    idle: u64,
+}
+
+#[derive(Clone)]
+struct CpuSample {
+    all: CpuTimes,
+    cores: Vec<CpuTimes>,
+}
+
 struct Cache {
     at: Option<Instant>,
     text: String,
-    prev_cpu: Option<(u64, u64)>,
+    prev_cpu: Option<CpuSample>,
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -27,9 +39,7 @@ fn cache() -> &'static Mutex<Cache> {
     })
 }
 
-fn read_cpu() -> Option<(u64, u64)> {
-    let raw = std::fs::read_to_string("/proc/stat").ok()?;
-    let line = raw.lines().next()?;
+fn parse_cpu_line(line: &str) -> Option<CpuTimes> {
     let values: Vec<u64> = line
         .split_whitespace()
         .skip(1)
@@ -40,7 +50,96 @@ fn read_cpu() -> Option<(u64, u64)> {
     }
     let total: u64 = values.iter().sum();
     let idle = values[3] + values[4];
-    Some((total, idle))
+    Some(CpuTimes { total, idle })
+}
+
+fn read_cpu() -> Option<CpuSample> {
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let mut all = None;
+    let mut indexed: Vec<(usize, CpuTimes)> = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with("cpu ") || line == "cpu" {
+            all = parse_cpu_line(line);
+        } else if let Some(rest) = line.strip_prefix("cpu") {
+            let Some((idx, _)) = rest.split_once(' ') else { continue };
+            let Ok(idx) = idx.parse::<usize>() else { continue };
+            if let Some(times) = parse_cpu_line(line) {
+                indexed.push((idx, times));
+            }
+        } else {
+            break;
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Some(CpuSample {
+        all: all?,
+        cores: indexed.into_iter().map(|(_, times)| times).collect(),
+    })
+}
+
+fn cpu_ratio(prev: Option<&CpuTimes>, now: &CpuTimes) -> f64 {
+    match prev {
+        Some(p) if now.total > p.total => {
+            let dt = (now.total - p.total) as f64;
+            let di = now.idle.saturating_sub(p.idle) as f64;
+            (1.0 - di / dt).clamp(0.0, 1.0)
+        }
+        _ => 0.0,
+    }
+}
+
+fn read_cpu_temp() -> Option<f64> {
+    const CPU_SENSORS: &[&str] = &[
+        "k10temp", "coretemp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal",
+    ];
+    let read_milli = |path: &std::path::Path| -> Option<f64> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let v = raw.trim().parse::<f64>().ok()?;
+        Some(v / 1000.0)
+    };
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let Ok(name) = std::fs::read_to_string(dir.join("name")) else { continue };
+            if !CPU_SENSORS.contains(&name.trim()) {
+                continue;
+            }
+            if let Some(v) = read_milli(&dir.join("temp1_input")) {
+                return Some(v);
+            }
+            let mut temps: Vec<_> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let f = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                    f.starts_with("temp") && f.ends_with("_input")
+                })
+                .collect();
+            temps.sort();
+            for p in temps {
+                if let Some(v) = read_milli(&p) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let Ok(kind) = std::fs::read_to_string(dir.join("type")) else { continue };
+            if !CPU_SENSORS.contains(&kind.trim()) {
+                continue;
+            }
+            if let Some(v) = read_milli(&dir.join("temp")) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn read_mem() -> Option<(u64, u64)> {
@@ -163,24 +262,38 @@ fn label_value(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
 }
 
-fn build_host_text(prev_cpu: Option<(u64, u64)>) -> (String, Option<(u64, u64)>) {
+fn build_host_text(prev_cpu: Option<CpuSample>) -> (String, Option<CpuSample>) {
     let cpu_now = read_cpu();
-    let ratio = match (prev_cpu, cpu_now) {
-        (Some((pt, pi)), Some((t, i))) if t > pt => {
-            let dt = (t - pt) as f64;
-            let di = i.saturating_sub(pi) as f64;
-            (1.0 - di / dt).clamp(0.0, 1.0)
-        }
+    let ratio = match (&prev_cpu, &cpu_now) {
+        (Some(prev), Some(now)) => cpu_ratio(Some(&prev.all), &now.all),
         _ => 0.0,
     };
 
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "# HELP host_cpu_usage_ratio Host CPU utilisation over the last scraped interval."
+        "# HELP host_cpu_usage_ratio Host CPU utilisation aggregated across all cores over the last scraped interval."
     );
     let _ = writeln!(text, "# TYPE host_cpu_usage_ratio gauge");
     let _ = writeln!(text, "host_cpu_usage_ratio {:.4}", ratio);
+    if let Some(now) = &cpu_now {
+        if !now.cores.is_empty() {
+            let _ = writeln!(
+                text,
+                "# HELP host_cpu_core_ratio Per-core CPU utilisation over the last scraped interval."
+            );
+            let _ = writeln!(text, "# TYPE host_cpu_core_ratio gauge");
+            for (i, core) in now.cores.iter().enumerate() {
+                let prev = prev_cpu.as_ref().and_then(|p| p.cores.get(i));
+                let _ = writeln!(text, "host_cpu_core_ratio{{core=\"{i}\"}} {:.4}", cpu_ratio(prev, core));
+            }
+        }
+    }
+    if let Some(temp) = read_cpu_temp() {
+        let _ = writeln!(text, "# HELP host_cpu_temp_celsius CPU temperature.");
+        let _ = writeln!(text, "# TYPE host_cpu_temp_celsius gauge");
+        let _ = writeln!(text, "host_cpu_temp_celsius {:.1}", temp);
+    }
 
     if let Some((total, used)) = read_mem() {
         let _ = writeln!(text, "# HELP host_mem_bytes Host memory in bytes.");
@@ -245,7 +358,7 @@ pub fn host_text() -> String {
             .at
             .map(|at| at.elapsed() < TTL && !cache.text.is_empty())
             .unwrap_or(false);
-        (cache.prev_cpu, fresh.then(|| cache.text.clone()))
+        (cache.prev_cpu.clone(), fresh.then(|| cache.text.clone()))
     };
     if let Some(text) = cached {
         return text;
