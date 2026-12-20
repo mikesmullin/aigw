@@ -51,7 +51,7 @@ a hosted model.
 
 ## References
 
-- [chat](https://github.com/mikesmullin/chat) and [factory](https://github.com/mikesmullin/factory) send model requests through `aigw`.
-- [inference](https://github.com/mikesmullin/inference) and [agl](https://github.com/mikesmullin/agl) are related local-inference projects.
+- [chat](https://github.com/mikesmullin/chat) sends model requests through `aigw`.
+- [agl](https://github.com/mikesmullin/agl) is a related local-inference project.
 - [angela](https://github.com/mikesmullin/angela) handles conversations.
 - [sandbox](https://github.com/mikesmullin/sandbox) runs tasks in isolation.
