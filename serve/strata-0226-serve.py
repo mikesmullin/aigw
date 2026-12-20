@@ -31,7 +31,7 @@ from pathlib import Path
 
 # Strata checkout: holds the terminal/ package (serve/, setup.py, engine)
 # since the 0.2.16 layout, the engine binaries and the run configs.
-STRATA_ROOT = Path("/workspace/models/runtimes/strata-0.2.26")
+STRATA_ROOT = Path("/workspace/models/runtimes/strata")
 TERMINAL_ROOT = STRATA_ROOT / "terminal"
 # Same script_dir as config.yaml, so the derived config sits with the launcher
 # scripts rather than in STRATA_ROOT (setup.py globs strata-*.json there and
