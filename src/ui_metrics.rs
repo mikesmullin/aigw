@@ -20,6 +20,7 @@ fn label<'a>(labels: &'a [(String, String)], name: &str) -> &'a str {
 
 fn parse_prometheus(text: &str) -> Value {
     let mut cpu = 0.0f64;
+    let mut cpu_name = String::new();
     let mut cpu_temp: Option<f64> = None;
     let mut cpu_cores: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
     let mut mem_total = 0f64;
@@ -45,6 +46,7 @@ fn parse_prometheus(text: &str) -> Value {
         };
         match name {
             "host_cpu_usage_ratio" => cpu = value,
+            "host_cpu_name" => cpu_name = label(&labels, "name").to_string(),
             "host_cpu_temp_celsius" => cpu_temp = Some(value),
             "host_cpu_core_ratio" => {
                 if let Ok(core) = label(&labels, "core").parse::<usize>() {
@@ -73,7 +75,7 @@ fn parse_prometheus(text: &str) -> Value {
                     disks[idx][key] = json!(value);
                 }
             }
-            "gpu_utilization_ratio" | "gpu_mem_bytes" | "gpu_temp_celsius" | "gpu_power_watts" => {
+            "gpu_utilization_ratio" | "gpu_mem_bytes" | "gpu_temp_celsius" | "gpu_power_watts" | "gpu_name" => {
                 let gpu = label(&labels, "gpu").to_string();
                 let idx = match gpus
                     .iter()
@@ -86,6 +88,7 @@ fn parse_prometheus(text: &str) -> Value {
                     }
                 };
                 match name {
+                    "gpu_name" => gpus[idx]["name"] = json!(label(&labels, "name")),
                     "gpu_utilization_ratio" => gpus[idx]["util"] = json!(value),
                     "gpu_temp_celsius" => gpus[idx]["temp"] = json!(value),
                     "gpu_power_watts" => gpus[idx]["power"] = json!(value),
@@ -117,6 +120,7 @@ fn parse_prometheus(text: &str) -> Value {
     }
     json!({
         "cpu": cpu,
+        "cpuName": cpu_name,
         "cpuTemp": cpu_temp,
         "cpuCores": cpu_cores.into_values().collect::<Vec<f64>>(),
         "mem": {"total": mem_total, "used": mem_used},

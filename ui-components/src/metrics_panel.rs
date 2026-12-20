@@ -62,6 +62,12 @@ pub const CSS: &str = r#"
   position: absolute; left: 0; right: 0; bottom: 0;
   background: var(--ok); border-radius: 1px;
 }
+#runtime .met-subname {
+  font-size: 8px; line-height: 1.1; min-height: 9px; color: var(--gray-dim);
+  text-transform: uppercase; letter-spacing: .06em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-top: -2px; margin-bottom: -2px;
+}
 #runtime .met-chart-head > i { color: var(--accent-soft); font-size: 12px; line-height: 1; }
 #runtime .met-ring { width: 26px; height: 26px; flex: none; color: var(--accent); display: block; }
 #runtime .met-miniring { width: 16px; height: 16px; flex: none; color: var(--accent); }
@@ -108,6 +114,7 @@ fn chart(
     cores: Option<(&str, &str, &str)>,
     grid_values: Option<&str>,
     temp: Option<(&str, &str)>,
+    subname: Option<&str>,
 ) -> Node {
     let mut head = vec![
         Node::icon(icon),
@@ -151,12 +158,12 @@ fn chart(
     } else {
         "met-chart-head"
     };
-    m("div")
-        .class("met-chart")
-        .kids(vec![
-            m("div").class(head_cls).kids(head),
-            m("div").class("met-plot").kids(vec![sparkline::view_cores(history, cores)]),
-        ])
+    let mut kids = vec![m("div").class(head_cls).kids(head)];
+    if let Some(name) = subname {
+        kids.push(m("div").class("met-subname").text(name));
+    }
+    kids.push(m("div").class("met-plot").kids(vec![sparkline::view_cores(history, cores)]));
+    m("div").class("met-chart").kids(kids)
 }
 
 const POWER_MAX_W: i64 = 450;
@@ -195,6 +202,7 @@ pub fn parts(st: &str) -> Vec<Node> {
                 Some((&core_iter, &core_points, core_tone)),
                 Some(&core_values),
                 Some((st, &format!("{met}.cpuTemp"))),
+                Some(&format!("({met}.cpuName || '')")),
             ),
             chart(
                 "memory",
@@ -205,6 +213,7 @@ pub fn parts(st: &str) -> Vec<Node> {
                 None,
                 None,
                 None,
+                Some("''"),
             ),
         ]);
     let charts_right = m("div")
@@ -225,6 +234,7 @@ pub fn parts(st: &str) -> Vec<Node> {
                             m("circle").at(&[("cx", "8"), ("cy", "8"), ("r", "6"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "2"), ("pathLength", "1"), ("stroke-linecap", "round"), ("transform", "rotate(-90 8 8)")]).bind("stroke-dasharray", "(g.util || 0) + ' 1'"),
                         ]),
                     ]),
+                    m("div").class("met-subname").text("(g.name || '')"),
                     sparkline::view(&format!(
                         "{st}.spark((({met}.history && {met}.history.gpus[i] && {met}.history.gpus[i].util) || []), 1)"
                     )),

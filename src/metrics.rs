@@ -88,6 +88,16 @@ fn cpu_ratio(prev: Option<&CpuTimes>, now: &CpuTimes) -> f64 {
     }
 }
 
+fn read_cpu_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    raw.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == "model name")
+            .then(|| value.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
 fn read_cpu_temp() -> Option<f64> {
     const CPU_SENSORS: &[&str] = &[
         "k10temp", "coretemp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal",
@@ -211,6 +221,7 @@ fn read_disks() -> Vec<(String, u64, u64)> {
 
 struct Gpu {
     index: String,
+    name: String,
     util: f64,
     mem_total: f64,
     mem_used: f64,
@@ -221,7 +232,7 @@ struct Gpu {
 fn read_gpus() -> Vec<Gpu> {
     let out = std::process::Command::new("nvidia-smi")
         .args([
-            "--query-gpu=index,utilization.gpu,memory.total,memory.used,temperature.gpu,power.draw",
+            "--query-gpu=index,utilization.gpu,memory.total,memory.used,temperature.gpu,power.draw,name",
             "--format=csv,noheader,nounits",
         ])
         .output();
@@ -248,6 +259,7 @@ fn read_gpus() -> Vec<Gpu> {
             }
             Some(Gpu {
                 index: cols[0].trim().to_string(),
+                name: cols.get(6).map(|v| v.trim().to_string()).unwrap_or_default(),
                 util: num(cols[1])?,
                 mem_total: num(cols[2]).unwrap_or(0.0) * 1024.0 * 1024.0,
                 mem_used: num(cols[3]).unwrap_or(0.0) * 1024.0 * 1024.0,
@@ -276,6 +288,11 @@ fn build_host_text(prev_cpu: Option<CpuSample>) -> (String, Option<CpuSample>) {
     );
     let _ = writeln!(text, "# TYPE host_cpu_usage_ratio gauge");
     let _ = writeln!(text, "host_cpu_usage_ratio {:.4}", ratio);
+    if let Some(name) = read_cpu_name() {
+        let _ = writeln!(text, "# HELP host_cpu_name CPU model name.");
+        let _ = writeln!(text, "# TYPE host_cpu_name gauge");
+        let _ = writeln!(text, "host_cpu_name{{name=\"{}\"}} 1", label_value(&name));
+    }
     if let Some(now) = &cpu_now {
         if !now.cores.is_empty() {
             let _ = writeln!(
@@ -324,6 +341,20 @@ fn build_host_text(prev_cpu: Option<CpuSample>) -> (String, Option<CpuSample>) {
                 g.index,
                 (g.util / 100.0).clamp(0.0, 1.0)
             );
+        }
+        if gpus.iter().any(|g| !g.name.is_empty()) {
+            let _ = writeln!(text, "# HELP gpu_name GPU model name.");
+            let _ = writeln!(text, "# TYPE gpu_name gauge");
+            for g in &gpus {
+                if !g.name.is_empty() {
+                    let _ = writeln!(
+                        text,
+                        "gpu_name{{gpu=\"{}\",name=\"{}\"}} 1",
+                        g.index,
+                        label_value(&g.name)
+                    );
+                }
+            }
         }
         let _ = writeln!(text, "# HELP gpu_mem_bytes GPU memory in bytes.");
         let _ = writeln!(text, "# TYPE gpu_mem_bytes gauge");
