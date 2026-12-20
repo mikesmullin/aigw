@@ -23,6 +23,17 @@ use tokio::sync::{oneshot, Mutex, Notify};
 use crate::config::Config;
 use crate::runtime::{Phase, Runtime, SpawnOutcome};
 
+fn process_uptime_secs() -> Option<u64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after = &stat[stat.rfind(')')? + 1..];
+    let ticks: f64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as f64 } else { 100.0 };
+    Some((uptime - ticks / hz).max(0.0) as u64)
+}
+
 /// Safety expiry for chat turn records that never got an `end` notification.
 pub const TURN_EXPIRY: Duration = Duration::from_secs(1800);
 /// Finished pending-swap ops are pruned after this long.
@@ -1158,7 +1169,7 @@ impl Hub {
     }
 
     fn started_secs(&self) -> u64 {
-        self.created.elapsed().as_secs()
+        process_uptime_secs().unwrap_or_else(|| self.created.elapsed().as_secs())
     }
 
     pub async fn metrics_gauges(&self) -> (u64, Vec<(String, usize, usize)>) {
