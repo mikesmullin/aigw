@@ -103,6 +103,14 @@ pub const CSS: &str = r#"
 #runtime .rt-icon-btn:hover { border-color: var(--border); background: var(--panel-2); }
 #runtime .rt-icon-btn[disabled] { opacity: .45; cursor: default; }
 #runtime .rt-icon-btn.is-stop { color: var(--danger, #d9534f); }
+#runtime .rt-fav {
+  border: 1px solid transparent; background: transparent;
+  color: var(--muted, #8b9bb4);
+  font-size: 12px; line-height: 1;
+  cursor: pointer; padding: 2px 5px; border-radius: 6px;
+}
+#runtime .rt-fav:hover { border-color: var(--border); background: var(--panel-2); color: var(--text, #e7ecf3); }
+#runtime .rt-fav.is-fav { color: var(--pastel-amber, #f5d8a6); }
 #runtime .rt-table .rt-row:not(.rt-row-head):hover {
   background: color-mix(in srgb, var(--panel-2) 55%, transparent);
 }
@@ -152,6 +160,18 @@ fn unavailable(st: &str) -> Node {
         .class("rt-note")
         .show(&format!("!{rt}.available"))
         .text(&format!("'aigw unreachable — ' + ({rt}.error || 'no state')"))
+}
+
+fn fav_star(st: &str, reference: &str) -> Node {
+    m("button")
+        .attr("type", "button")
+        .bind("class", &format!("'rt-fav' + ({st}.favs[{reference}] ? ' is-fav' : '')"))
+        .bind("title", &format!("({st}.favs[{reference}] ? 'unfavorite ' : 'favorite ') + ({reference})"))
+        .on("click", &format!("{st}.toggleFav({reference})"))
+        .child(m("i").bind(
+            "class",
+            &format!("'ph ' + ({st}.favs[{reference}] ? 'ph-fill ph-star' : 'ph-star')"),
+        ))
 }
 
 fn models(st: &str) -> Node {
@@ -215,6 +235,7 @@ fn models(st: &str) -> Node {
                                 ]),
                             ]),
                             td(vec![
+                                fav_star(st, "'local:' + p.alias"),
                                 m("span").class("rt-name").kids(vec![
                                     m("span")
                                         .bind("title", "'local:' + p.alias")
@@ -257,7 +278,10 @@ fn models(st: &str) -> Node {
                         .kids(vec![
                             td(vec![m("span")]),
                             td(vec![m("span")]),
-                            td(vec![m("span").class("rt-name").bind("title", "ref").text("ref")]),
+                            td(vec![
+                                fav_star(st, "ref"),
+                                m("span").class("rt-name").bind("title", "ref").text("ref"),
+                            ]),
                             td(vec![m("span")]),
                             td(vec![m("span")]),
                             td(vec![m("span").text("(m.in_flight || 0) + ' / ' + (m.limit || 0)")]),

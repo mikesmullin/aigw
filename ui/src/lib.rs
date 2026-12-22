@@ -32,6 +32,64 @@ fn toggle(this: JsValue, args: js_sys::Array) -> JsValue {
     post_toggle(&alias);
     JsValue::UNDEFINED
 }
+const FAVS_KEY: &str = "aigw.favModels";
+fn storage() -> Option<JsValue> {
+    let w: JsValue = js::window().into();
+    let storage = js::get(&w, "localStorage");
+    if js::is_missing(&storage) { None } else { Some(storage) }
+}
+fn favs_from_storage() -> JsValue {
+    let out: JsValue = js::obj().into();
+    if let Some(storage) = storage() {
+        let raw = js::call(&storage, "getItem", &[JsValue::from_str(FAVS_KEY)]);
+        if let Some(text) = raw.as_string() {
+            if let Ok(parsed) = js_sys::JSON::parse(&text) {
+                if parsed.is_object() {
+                    if let Ok(keys) = js_sys::Reflect::own_keys(&parsed) {
+                        for k in keys.iter() {
+                            let key = k.as_string().unwrap_or_default();
+                            if js::get_bool(&parsed, &key) {
+                                js::set(&out, &key, &JsValue::from_bool(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+fn favs_to_storage(favs: &JsValue) {
+    if let Some(storage) = storage() {
+        if let Ok(json) = js_sys::JSON::stringify(favs) {
+            let text: JsValue = json.into();
+            if let Some(s) = text.as_string() {
+                js::call(&storage, "setItem", &[JsValue::from_str(FAVS_KEY), JsValue::from_str(&s)]);
+            }
+        }
+    }
+}
+fn toggle_fav(_this: JsValue, args: js_sys::Array) -> JsValue {
+    let reference = js::arg_str(&args, 0);
+    if reference.is_empty() { return JsValue::UNDEFINED; }
+    let store = mjs::store_ref("runtime");
+    let favs = js::get(&store, "favs");
+    let next: JsValue = js::obj().into();
+    if let Ok(keys) = js_sys::Reflect::own_keys(&favs) {
+        for k in keys.iter() {
+            let key = k.as_string().unwrap_or_default();
+            if key != reference && js::get_bool(&favs, &key) {
+                js::set(&next, &key, &JsValue::from_bool(true));
+            }
+        }
+    }
+    if !js::get_bool(&favs, &reference) {
+        js::set(&next, &reference, &JsValue::from_bool(true));
+    }
+    favs_to_storage(&next);
+    put("favs", next);
+    JsValue::UNDEFINED
+}
 fn phase(runtime: &JsValue, alias: &str) -> String {
     let presets = js::get(&js::get(runtime, "state"), "presets");
     if !js_sys::Array::is_array(&presets) { return String::new(); }
@@ -129,9 +187,11 @@ impl App for Ui {
     fn register_stores(&self, rt: &mut Runtime) {
         let mut d = Def::new().named("runtime");
         d.val("runtime", &js::obj().into()).val("metrics", &js::obj().into())
+            .val("favs", &favs_from_storage())
             .str("rtError", "").bool("rtBusy", false)
             .str("logAlias", "").str("logText", "")
             .method("togglePreset", toggle).method("loadLog", load_log)
+            .method("toggleFav", toggle_fav)
             .method("pct", helpers::fmt_pct).method("gib", helpers::fmt_gib).method("dur", helpers::fmt_dur)
             .method("gbPair", helpers::fmt_gb_pair).method("spark", helpers::spark_points)
             .method("sizePair", helpers::fmt_size_pair)
